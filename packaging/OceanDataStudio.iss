@@ -1,0 +1,18 @@
+[Setup]
+AppId=OceanDataStudio
+AppName=Ocean Data Studio
+AppVersion=0.1.0
+DefaultDirName={localappdata}\Programs\OceanDataStudio
+DefaultGroupName=Ocean Data Studio
+PrivilegesRequired=lowest
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+OutputDir=..\dist
+OutputBaseFilename=OceanDataStudio-0.1.0-Windows-x64-Setup
+Compression=lzma2
+SolidCompression=yes
+UninstallDisplayIcon={app}\OceanDataStudio.exe
+[Files]
+Source: "..\dist\OceanDataStudio\*"; DestDir: "{app}"; Flags: recursesubdirs createallsubdirs ignoreversion
+[Icons]
+Name: "{group}\Ocean Data Studio"; Filename: "{app}\OceanDataStudio.exe"

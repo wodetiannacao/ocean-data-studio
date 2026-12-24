@@ -1,0 +1,17 @@
+services:
+  ocean:
+    build: .
+    ports:
+      - "127.0.0.1:8765:8765"
+    environment:
+      OCEAN_PASSWORD: "${OCEAN_PASSWORD:?Set a private password of at least 12 characters}"
+      OCEAN_HOSTS: "${OCEAN_HOSTS:-localhost,127.0.0.1}"
+      OCEAN_HTTPS: "${OCEAN_HTTPS:-0}"
+    read_only: true
+    tmpfs:
+      - /tmp:size=512m,mode=1777
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    mem_limit: 2g

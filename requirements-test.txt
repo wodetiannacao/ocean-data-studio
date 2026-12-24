@@ -1,0 +1,4 @@
+-r requirements.txt
+httpx==0.28.1
+hdf5storage==0.2.2
+xlwt==1.3.0

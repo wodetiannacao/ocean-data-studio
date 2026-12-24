@@ -1,0 +1,13 @@
+.venv*/
+__pycache__/
+*.py[cod]
+node_modules/
+dist/
+build/
+artifacts/
+.env
+.test-tools/
+.test-browser/
+ocean/static/vendor/
+ocean/maps/
+ocean/samples/

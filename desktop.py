@@ -1,0 +1,69 @@
+"""Private loopback service + Windows WebView2. No online bootstrapper."""
+import ctypes,os,secrets,socket,sys,tempfile,threading,time
+from pathlib import Path
+def webview2_installed():
+    import winreg
+    for hive in (winreg.HKEY_CURRENT_USER,winreg.HKEY_LOCAL_MACHINE):
+        for flag in (winreg.KEY_WOW64_32KEY,winreg.KEY_WOW64_64KEY):
+            try:
+                with winreg.OpenKey(hive,r'Software\Microsoft\EdgeUpdate\Clients',0,winreg.KEY_READ|flag) as clients:
+                    for i in range(winreg.QueryInfoKey(clients)[0]):
+                        try:
+                            with winreg.OpenKey(clients,winreg.EnumKey(clients,i)) as sub:
+                                name=winreg.QueryValueEx(sub,'name')[0];ver=winreg.QueryValueEx(sub,'pv')[0]
+                                if 'webview2' in name.lower() and ver and ver!='0.0.0.0':return True
+                        except OSError:continue
+            except OSError:continue
+    return False
+def launch():
+    if sys.platform!='win32':raise RuntimeError('桌面包面向 Windows x64；其他系统可使用网页服务。')
+    if not webview2_installed():raise RuntimeError('未检测到 Microsoft Edge WebView2 Runtime。请用已下载的官方 x64 Evergreen 独立安装程序安装后重试；本软件不会联网代装。')
+    import webview,uvicorn
+    from ocean.server import create_app
+    webview.settings['ALLOW_DOWNLOADS']=True
+    pwd=secrets.token_urlsafe(24)
+    with tempfile.TemporaryDirectory(prefix='OceanStudio-') as wd,socket.socket() as sock:
+        sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
+        srv=uvicorn.Server(uvicorn.Config(create_app(pwd,wd),log_config=None,access_log=False));t=threading.Thread(target=srv.run,kwargs={'sockets':[sock]},daemon=True);t.start()
+        for _ in range(250):
+            if srv.started:break
+            if not t.is_alive():break
+            time.sleep(.04)
+        if not srv.started:raise RuntimeError('本机回环服务未启动，请检查安全软件设置。')
+        try:
+            webview.create_window('海洋数据工坊 · Ocean Data Studio',f'http://127.0.0.1:{port}/#access={pwd}',width=1240,height=820,min_size=(720,520))
+            webview.start(gui='edgechromium',private_mode=True)
+        finally:srv.should_exit=True;t.join(8)
+def selftest(out):
+    """Exercise frozen dependencies, static assets, real loopback HTTP and PNG export."""
+    import urllib.request,urllib.error,http.cookiejar,json,traceback
+    import uvicorn
+    from ocean.server import create_app,HERE
+    try:
+        for asset in ['static/vendor/vue.min.js','static/vendor/plotly.min.js','maps/land-50m.json','samples/section.nc']:
+            if not (HERE/asset).is_file():raise RuntimeError('Missing packaged '+asset)
+        with tempfile.TemporaryDirectory() as wd,socket.socket() as sock:
+            sock.bind(('127.0.0.1',0));port=sock.getsockname()[1];pwd=secrets.token_urlsafe(24)
+            server=uvicorn.Server(uvicorn.Config(create_app(pwd,wd),access_log=False,log_config=None))
+            thr=threading.Thread(target=server.run,kwargs={'sockets':[sock]},daemon=True);thr.start()
+            try:
+                for _ in range(300):
+                    if server.started:break
+                    time.sleep(.04)
+                browser=urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()),urllib.request.ProxyHandler({}))
+                def request(p,data=None):
+                    r=urllib.request.Request(f'http://127.0.0.1:{port}/'+p,data=json.dumps(data).encode() if data is not None else None, headers={'X-Ocean-Request':'1','Content-Type':'application/json'})
+                    with browser.open(r,timeout=20) as res:return res.read()
+                assert b'Ocean Data Studio' in request('');request('api/login',{'password':pwd});fid=json.loads(request('api/sample/section',{}))['id']
+                pic=request(f'api/file/{fid}/png',{'x':'time','y':'depth','z':'temperature','mode':'heat'});assert pic[:8]==bytes.fromhex('89504e470d0a1a0a')
+            finally:server.should_exit=True;thr.join(8)
+        out.write_text('PASS: packaged runtime, storage, frontend, NC, API, Matplotlib PNG',encoding='utf8')
+    except Exception:
+        out.write_text(traceback.format_exc(),encoding='utf8');raise
+if __name__=='__main__':
+    if len(sys.argv)==3 and sys.argv[1]=='--self-test':
+        selftest(Path(sys.argv[2]));sys.exit(0)
+    try:launch()
+    except Exception as e:
+        if sys.platform=='win32':ctypes.windll.user32.MessageBoxW(None,str(e),'海洋数据工坊',16)
+        else:raise
