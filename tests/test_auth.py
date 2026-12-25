@@ -1,6 +1,7 @@
 """Synthetic verification of persistent web auth and independent file sessions."""
 import os,secrets,sqlite3,tempfile,time,unittest
 from pathlib import Path
+from contextlib import closing
 from unittest.mock import patch
 from fastapi.testclient import TestClient
 from ocean.auth import AUTH_TTL,COOKIE,token_digest,WebAuth
@@ -33,7 +34,7 @@ class PersistentAuth(unittest.TestCase):
             fid=t.post('/api/sample/section').json()['id']
             self.assertEqual(t.get('/api/files').json()[0]['id'],fid)
             dbpath=app.state.storage.folder/'.auth'/'tokens.sqlite3'
-            with sqlite3.connect(dbpath) as con:
+            with closing(sqlite3.connect(dbpath)) as con:
                 digest,expiry,folder=con.execute('select digest,expires,folder_id from tokens').fetchone()
             self.assertEqual(digest,token_digest(tok));self.assertEqual(len(digest),32)
             self.assertAlmostEqual(expiry,self.now[0]+AUTH_TTL)
@@ -65,7 +66,7 @@ class PersistentAuth(unittest.TestCase):
             self.now[0]+=AUTH_TTL-1
             r=t.get('/api/status');self.assertEqual(r.status_code,200)
             self.assertIn('Max-Age=31536000',r.headers['set-cookie'])
-            with sqlite3.connect(self.root/'ocean-sessions'/'.auth'/'tokens.sqlite3') as con:
+            with closing(sqlite3.connect(self.root/'ocean-sessions'/'.auth'/'tokens.sqlite3')) as con:
                 expiry=con.execute('select expires from tokens where digest=?',(token_digest(tok),)).fetchone()[0]
             self.assertAlmostEqual(expiry,self.now[0]+AUTH_TTL)
             self.now[0]=born+2*AUTH_TTL-2
@@ -100,7 +101,7 @@ class PersistentAuth(unittest.TestCase):
             self.assertEqual(e.exception.status_code,429)
             auth.revoke(first);third=auth.issue();self.assertNotEqual(second,third)
             self.now[0]+=AUTH_TTL+1;auth.clean()
-            with sqlite3.connect(auth.path) as con:self.assertEqual(con.execute('select count(*) from tokens').fetchone()[0],0)
+            with closing(sqlite3.connect(auth.path)) as con:self.assertEqual(con.execute('select count(*) from tokens').fetchone()[0],0)
             if os.name=='posix':
                 self.assertEqual(auth.path.stat().st_mode&0o777,0o600)
                 self.assertEqual(auth.folder.stat().st_mode&0o777,0o700)
