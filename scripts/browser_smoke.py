@@ -93,6 +93,57 @@ def run():
                 p.get_by_role('button',name='导出',exact=True).click()
                 with p.expect_download() as d:p.get_by_role('button',name='选区 Excel').click()
                 d.value.save_as(str(out/'v3-selection.xlsx'))
+                # Actual user-facing import wizard: non-UTF8 TXT with title and units.
+                rows=['南海模拟观测数据','演示说明｜非现场资料','年;月;日;时;温度;盐度','Y;M;D;h;°C;PSU']
+                rows += [f'2025;4;{20+i//4};{(i%4)*6};{24+i*.13:.2f};{33.5+i*.04:.2f}' for i in range(12)]
+                # GB18030 payload via the real browser File/XHR input, not a mock API.
+                p.locator('input[type=file]').set_input_files({'name':'模拟潜标观测.txt','mimeType':'text/plain','buffer':('\n'.join(rows)+'\n').encode('gb18030')})
+                wizard=p.get_by_role('dialog',name='表格导入预览')
+                wizard.wait_for()
+                # Automatic delimiter/encoding and manually skipping the units row.
+                assert wizard.get_by_label('字符编码').input_value()=='gb18030'
+                assert wizard.get_by_label('分隔符').input_value()=='semicolon'
+                wizard.get_by_label('表头所在行').fill('3')
+                wizard.get_by_label('数据起始行').fill('5')
+                wizard.get_by_role('button',name='刷新预览').click()
+                wizard.locator('.import-table tbody tr').first.wait_for()
+                p.wait_for_function("document.querySelector('.import-summary>div:nth-child(3) strong').textContent==='5'")
+                wizard.get_by_label('时间来源').select_option('components')
+                for label,col in [('年','年'),('月','月'),('日','日'),('时','时')]:
+                    wizard.get_by_label('时间'+label+'列').select_option(col)
+                wizard.get_by_role('button',name='刷新预览').click()
+                wizard.get_by_text('派生时间',exact=True).wait_for()
+                p.locator('.toast').wait_for(state='hidden',timeout=6000)
+                p.locator('.import-config').evaluate('(e)=>e.scrollTop=0');p.screenshot(path=str(out/'v03-TXT导入预览.png'))
+                wizard.get_by_role('button',name='原始行').click()
+                wizard.get_by_text('南海模拟观测数据',exact=True).wait_for()
+                p.screenshot(path=str(out/'v03-TXT原始行.png'))
+                wizard.get_by_role('button',name='应用并打开数据').click()
+                wizard.wait_for(state='hidden')
+                p.wait_for_function("document.querySelector('.breadcrumb strong').textContent.includes('模拟潜标观测.txt')")
+                p.get_by_role('button',name='统计',exact=True).last.click()
+                p.wait_for_function("document.querySelector('.statstrip strong')?.textContent==='12'")
+                # Excel merged-title/preamble and explicit serial-time settings.
+                from openpyxl import Workbook
+                wb=Workbook();ws=wb.active;ws.title='模拟观测';ws.merge_cells('A1:D1');ws['A1']='航次演示（合成数据）'
+                ws.merge_cells('A2:B2');ws['A2']='时间与位置';ws.merge_cells('C2:D2');ws['C2']='观测要素'
+                ws.append(['日期序号','深度','温度','盐度']);ws.append(['天','m','°C','PSU'])
+                for i in range(10):ws.append([45767+i/4,15+i*2,22.5+i*.15,33.9+i*.02])
+                other=wb.create_sheet('备用观测');other.append(['time','temp']);other.append(['2025-04-20',21.3])
+                xl=Path(tmp)/'complex.xlsx';wb.save(xl)
+                p.locator('input[type=file]').set_input_files({'name':'模拟航次观测.xlsx','mimeType':'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet','buffer':xl.read_bytes()})
+                wizard.wait_for();wizard.get_by_label('表头所在行').fill('3');wizard.get_by_label('数据起始行').fill('5')
+                wizard.get_by_role('button',name='刷新预览').click()
+                p.wait_for_function("document.querySelector('.import-summary>div:nth-child(3) strong').textContent==='5'")
+                wizard.get_by_label('时间来源').select_option('column')
+                wizard.get_by_label('原始时间列').select_option('日期序号')
+                wizard.get_by_label('导入时间格式').select_option('excel1900')
+                wizard.get_by_role('button',name='刷新预览').click()
+                wizard.get_by_text('派生时间',exact=True).wait_for()
+                p.locator('.toast').wait_for(state='hidden',timeout=6000);p.locator('.import-config').evaluate('(e)=>e.scrollTop=0');p.screenshot(path=str(out/'v03-Excel导入预览.png'))
+                wizard.get_by_role('button',name='应用并打开数据').click();wizard.wait_for(state='hidden')
+                p.get_by_role('button',name='统计',exact=True).last.click()
+                p.wait_for_function("document.querySelector('.statstrip strong')?.textContent==='10'")
                 # An entirely enclosed missing patch must remain paper-white even
                 # when it is wholly inside one filled color band.
                 import numpy as np, netCDF4 as nc
@@ -119,8 +170,13 @@ def run():
                 mob.goto(url);mob.locator('input[type=password]').fill('ocean_demo_12345');mob.get_by_role('button',name='进入工作台').click();mob.get_by_role('button',name='打开模拟潜标断面').click();mob.locator('#plot .heatmaplayer image').first.wait_for()
                 mob.get_by_title('显示或隐藏属性面板').click();assert mob.locator('.rightpanel').is_visible();mob.get_by_title('收起属性面板').click()
                 assert mob.evaluate('document.documentElement.scrollWidth<=window.innerWidth+1')
+                mob.locator('input[type=file]').set_input_files({'name':'mobile.csv','mimeType':'text/csv','buffer':b'time,temp\n2025-04-01,23\n2025-04-02,24\n'})
+                mobile_wizard=mob.get_by_role('dialog',name='表格导入预览');mobile_wizard.wait_for()
+                assert mob.evaluate('document.documentElement.scrollWidth<=window.innerWidth+1')
+                mobile_wizard.get_by_role('button',name='取消',exact=True).click();mobile_wizard.wait_for(state='hidden')
+
                 assert not errors,errors;assert not external,external
-                print('PASS: real Chromium desktop and 390px mobile: login, section + isolines, configurable field render, independent smoothing, X/Y maximum physical intervals and refinement, applied settings PNG, unchanged original stats, left panel toggle, slice controls, actual stats, variable preview, time conversion, audited missing/filter, Excel, logout. Enclosed missing-hole white pixel checked. No external requests. Canvas:',fig_dims,'Metrics:',metrics)
+                print('PASS: real Chromium desktop and 390px mobile: login, section + isolines, configurable field render, independent smoothing, X/Y maximum physical intervals and refinement, applied settings PNG, unchanged original stats, left panel toggle, slice controls, actual stats, variable preview, time conversion, audited missing/filter, Excel, logout. Enclosed missing-hole white pixel checked; real GB18030 TXT and XLSX import wizard, headers, time components and serial dates checked. No external requests. Canvas:',fig_dims,'Metrics:',metrics)
                 b.close()
         finally:sv.should_exit=True;thread.join(9)
 if __name__=='__main__':run()

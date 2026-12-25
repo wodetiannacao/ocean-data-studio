@@ -7,6 +7,16 @@ services:
       OCEAN_PASSWORD: "${OCEAN_PASSWORD:?Set a private password of at least 12 characters}"
       OCEAN_HOSTS: "${OCEAN_HOSTS:-localhost,127.0.0.1}"
       OCEAN_HTTPS: "${OCEAN_HTTPS:-0}"
+      OCEAN_MAX_FILE_BYTES: "${OCEAN_MAX_FILE_BYTES:-0}"
+      OCEAN_MAX_SESSION_BYTES: "${OCEAN_MAX_SESSION_BYTES:-0}"
+      OCEAN_MAX_FILES: "${OCEAN_MAX_FILES:-0}"
+      OCEAN_MIN_FREE_BYTES: "${OCEAN_MIN_FREE_BYTES:-1073741824}"
+      OCEAN_MIN_FREE_PERCENT: "${OCEAN_MIN_FREE_PERCENT:-10}"
+      OCEAN_SESSION_TTL_HOURS: "${OCEAN_SESSION_TTL_HOURS:-24}"
+      OCEAN_UPLOAD_IDLE_SECONDS: "${OCEAN_UPLOAD_IDLE_SECONDS:-90}"
+      OCEAN_UPLOAD_MAX_SECONDS: "${OCEAN_UPLOAD_MAX_SECONDS:-14400}"
+    volumes:
+      - ocean_sessions:/data
     read_only: true
     tmpfs:
       - /tmp:size=512m,mode=1777
@@ -15,3 +25,6 @@ services:
       - no-new-privileges:true
     pids_limit: 128
     mem_limit: 2g
+
+volumes:
+  ocean_sessions:

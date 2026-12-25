@@ -16,6 +16,7 @@ try:request('/api/status')
 except urllib.error.HTTPError as e:assert e.code==401
 else:raise AssertionError('Service lacks required authentication')
 request('/api/login',{'password':os.environ['OCEAN_PASSWORD']})
+status=json.loads(request('/api/status'));assert status['ttl_hours']==24 and status['max_file']==0 and status['max_session']==0 and status['max_files']==0
 fid=json.loads(request('/api/sample/section',{}))['id']
 cfg={'x':'time','y':'depth','z':'temperature','mode':'heat','time':{'enabled':True},'options':{'render_style':'both','cmap':'OceanThermal','color_range':'manual','vmin':12,'vmax':28,'isolines':True,'smooth':'gaussian','smooth_x':2,'smooth_y':10,'refine_mode':'step','step_x':.5,'step_y':3}}
 data=json.loads(request(f'/api/file/{fid}/plot',cfg))
@@ -24,5 +25,22 @@ pic=request(f'/api/file/{fid}/png',cfg)
 assert pic[:8]==bytes.fromhex('89504e470d0a1a0a')
 stats=json.loads(request(f'/api/file/{fid}/stats',{'var':'temperature'}))
 assert stats['valid']==2476 and stats['missing']==20
+if os.getenv('OCEAN_TEST_LARGE')=='1':
+    import tempfile,netCDF4 as nc,numpy as np
+    from pathlib import Path
+    with tempfile.TemporaryDirectory() as d:
+        p=Path(d)/'check-large.nc'
+        with nc.Dataset(p,'w') as f:
+            f.createDimension('record',9_500_000);v=f.createVariable('temperature','f4',('record',))
+            for i in range(0,9_500_000,500000):v[i:i+500000]=np.arange(i,i+500000,dtype='f4')
+        size=p.stat().st_size;assert size>32*1024**2
+        with p.open('rb') as fp:
+            req=urllib.request.Request(base+'/api/upload',data=fp,headers={'X-Ocean-Request':'1','X-Filename':'check-large.nc','Content-Length':str(size)},method='POST')
+            with opener.open(req,timeout=45) as r:info=json.loads(r.read())
+        dest=Path(os.environ['OCEAN_STORE'])/'ocean-sessions'
+        assert dest.parent==Path('/data')
+        assert next(dest.rglob(info['id']+'.nc')).stat().st_size==size
+        assert json.loads(request('/api/file/'+info['id']+'/stats',{'var':'temperature','ranges':{'record':[0,10]}}))['mean']==4.5
+        print(f'PASS: {size} byte NC streamed to protected Docker disk volume /data; exact selected mean 4.5')
 request('/api/logout',{})
 print('PASS: Compose built container, private loopback authentication, NC enhanced plotting/PNG and raw statistics')

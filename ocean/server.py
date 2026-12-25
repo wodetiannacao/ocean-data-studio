@@ -1,49 +1,49 @@
-"""Single-worker, authenticated API. Files are private per session, never served statically."""
+"""Single-worker authenticated API. Stream uploads into private disk storage."""
 from __future__ import annotations
-import asyncio,base64,csv,hashlib,hmac,io,json,math,os,re,secrets,shutil,tempfile,threading,time
+import asyncio,hmac,io,json,os,re,shutil,tempfile,time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import urlsplit,unquote
 from fastapi import FastAPI,Request,Response,HTTPException
-from fastapi.responses import JSONResponse,FileResponse
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.concurrency import run_in_threadpool
+from starlette.requests import ClientDisconnect
 import numpy as np,pandas as pd
 from .data import opened,Problem,numeric,summarize
 from .timeaxis import convert
 from .figures import model,png,js
 from .selection import resolve_bounds
-HERE=Path(__file__).resolve().parent;MAXFILE=32*1024**2;MAXSESSION=96*1024**2;TTL=3600
+from .storage import Store,StoragePolicy
+from .tableio import is_table,preview_table
+HERE=Path(__file__).resolve().parent
 ALLOWED={'.nc','.nc4','.cdf','.mat','.csv','.txt','.tsv','.xls','.xlsx'}
 def _safe_xl(s):
     if isinstance(s,str) and s.lstrip().startswith(('=','+','-','@','\t','\r')):return "'"+s
     return s
 
-def create_app(password=None,root=None):
+def create_app(password=None,root=None,*,desktop=False,policy=None,clock=time.time,disk_usage=shutil.disk_usage):
     password=password or os.getenv('OCEAN_PASSWORD','')
-    folder=Path(root or os.getenv('OCEAN_STORE', tempfile.gettempdir()))/'ocean-sessions'
-    folder.mkdir(mode=0o700,parents=True,exist_ok=True)
-    sess={};tries={};lock=threading.RLock(); limits=asyncio.Semaphore(3)
-    def clean():
-        now=time.time()
-        with lock:
-            for k,(sid,t) in list(sess.items()):
-                if now-t>TTL:
-                    sess.pop(k,None);shutil.rmtree(folder/sid,ignore_errors=True)
-            live={s for s,_ in sess.values()}
-            for p in list(folder.iterdir()):
-                if re.fullmatch(r'[a-f0-9]{32}',p.name) and p.name not in live and p.stat().st_mtime<now-TTL:shutil.rmtree(p,ignore_errors=True)
+    folder=Path(root or os.getenv('OCEAN_STORE',tempfile.gettempdir()))/'ocean-sessions'
+    policy=policy or StoragePolicy.from_env(desktop)
+    store=Store(folder,policy,clock,disk_usage)
+    tries={};limits=asyncio.Semaphore(3)
     @asynccontextmanager
     async def life(_):
         if len(password)<12:raise RuntimeError('请先设置不少于 12 字符的 OCEAN_PASSWORD；不会无认证启动服务。')
-        clean()
+        store.clean()
         async def loop():
-            while True:await asyncio.sleep(60);await run_in_threadpool(clean)
-        t=asyncio.create_task(loop());yield;t.cancel()
-        try:await t
-        except asyncio.CancelledError:pass
+            while True:await asyncio.sleep(60);await run_in_threadpool(store.clean)
+        t=asyncio.create_task(loop())
+        try:yield
+        finally:
+            t.cancel()
+            try:await t
+            except asyncio.CancelledError:pass
+            store.shutdown_desktop()
     app=FastAPI(title='Ocean Data Studio',docs_url=None,redoc_url=None,openapi_url=None,lifespan=life)
+    app.state.storage=store
     app.add_middleware(TrustedHostMiddleware,allowed_hosts=os.getenv('OCEAN_HOSTS','localhost,127.0.0.1,testserver').split(','))
     @app.middleware('http')
     async def protect(req,call):
@@ -56,106 +56,210 @@ def create_app(password=None,root=None):
         return resp
     @app.exception_handler(Problem)
     async def error(_,e):return JSONResponse({'detail':str(e)[:500]},status_code=422)
-    def session(r):
-        key=r.cookies.get('ocean_session','')
-        with lock:
-            rec=sess.get(key)
-            if not rec or time.time()-rec[1]>TTL:raise HTTPException(401,'请先登录；会话闲置一小时后失效')
-            sess[key]=(rec[0],time.time());return folder/rec[0]
-    async def body(r,n):
+    def lease(r):return store.lease(r.cookies.get('ocean_session',''))
+    async def obj(r):
         bb=bytearray()
         async for chunk in r.stream():
-            if len(bb)+len(chunk)>n:raise HTTPException(413,'请求超出大小限制')
+            if len(bb)+len(chunk)>65536:raise HTTPException(413,'请求参数超出大小限制')
             bb.extend(chunk)
-        return bytes(bb)
-    async def obj(r):
-        try:o=json.loads(await body(r,65536))
+        try:o=json.loads(bb)
         except (ValueError,UnicodeError):raise Problem('JSON 无效')
         if not isinstance(o,dict):raise Problem('请求格式无效')
         return o
     @app.post('/api/login')
     async def login(r:Request):
-        key=r.client.host if r.client else 'local';now=time.time();attempts=[t for t in tries.get(key,[]) if t>now-300];tries[key]=attempts
-        if len(attempts)>=10:raise HTTPException(429,'稍后再试')
+        key=r.client.host if r.client else 'local';now=time.time()
+        with store.lock:
+            # Don't grow an unbounded failed-login index.
+            for ip,v in list(tries.items()):
+                if not v or v[-1]<now-300:tries.pop(ip,None)
+            if key not in tries and len(tries)>=4096:raise HTTPException(429,'登录请求过多，请稍后再试')
+            attempts=[t for t in tries.get(key,[]) if t>now-300];tries[key]=attempts
+            if len(attempts)>=10:raise HTTPException(429,'稍后再试')
         p=(await obj(r)).get('password','')
         if not isinstance(p,str) or not hmac.compare_digest(p.encode(),password.encode()) or len(password)<12:
-            attempts.append(now);raise HTTPException(401,'访问口令不正确')
-        if len(sess)>=64:raise HTTPException(429,'在线会话已满')
-        sid=secrets.token_hex(16);(folder/sid).mkdir(mode=0o700);key=secrets.token_urlsafe(32);sess[key]=(sid,now)
-        resp=JSONResponse({'ok':True});resp.set_cookie('ocean_session',key,httponly=True,samesite='strict',secure=os.getenv('OCEAN_HTTPS','0')=='1');return resp
+            with store.lock:
+                if len(tries)<4096 or key in tries:attempts.append(now)
+            raise HTTPException(401,'访问口令不正确')
+        s=store.new()
+        resp=JSONResponse({'ok':True,**store.settings()});resp.set_cookie('ocean_session',s.key,httponly=True,samesite='strict',secure=os.getenv('OCEAN_HTTPS','0')=='1');return resp
     @app.get('/api/status')
-    def status(r:Request):session(r);return {'ok':True}
+    def status(r:Request):
+        with lease(r):return {'ok':True,**store.settings()}
     @app.post('/api/logout')
     def logout(r:Request):
-        f=session(r);sess.pop(r.cookies.get('ocean_session'),None);shutil.rmtree(f,ignore_errors=True);resp=JSONResponse({'ok':True});resp.delete_cookie('ocean_session');return resp
-    def store(f,name,raw,sheet=None):
+        with lease(r) as s:store.logout(s)
+        resp=JSONResponse({'ok':True});resp.delete_cookie('ocean_session');return resp
+    def safe_name(name):
+        name=Path(str(name).replace('\\','/')).name
+        if not name or '\x00' in name or len(name)>255:raise Problem('无效文件名')
         ext=Path(name).suffix.lower()
         if ext not in ALLOWED:raise Problem('文件扩展名不支持')
-        with lock:
-            if len(list(f.glob('*.name')))>=10 or sum(p.stat().st_size for p in f.iterdir())+len(raw)>MAXSESSION:raise HTTPException(413,'会话限 10 个文件 / 96 MiB，请删除旧数据')
-            fid=secrets.token_hex(12); p=f/(fid+ext)
-            with p.open('xb') as fp:fp.write(raw)
-        try:
-            info=inspect(p,sheet);(f/(fid+'.name')).write_text(Path(name.replace('\\','/')).name[:180],encoding='utf8')
-        except BaseException:
-            p.unlink(missing_ok=True);raise
-        return {'id':fid,'name':name,**info}
-    def inspect(p,sheet=None):
-        try:
-            with opened(p,sheet) as (vs,ss):return {'variables':[v.meta() for v in vs.values()],'sheets':ss}
-        except Problem:raise
-        except Exception as e:raise Problem('无法读取文件（请检查格式、表头或文件是否完整）：'+type(e).__name__) from e
+        return name,ext
     def resolve(f,fid):
         if not re.fullmatch('[a-f0-9]{24}',fid):raise HTTPException(404)
         if not (f/(fid+'.name')).is_file():raise HTTPException(404,'当前会话没有这个数据集')
-        return next((p for p in f.glob(fid+'.*') if p.suffix in ALLOWED),None)
+        p=next((p for p in f.glob(fid+'.*') if p.suffix in ALLOWED and p.is_file() and not p.is_symlink()),None)
+        if p is None:raise HTTPException(404,'当前会话文件已不可用')
+        return p
+    def read_settings(p):
+        side=p.with_suffix('.json')
+        if not side.exists():return {}
+        return json.loads(side.read_text(encoding='utf8'))
+    def atomic_write(path,content):
+        tmp=path.with_name(path.name+'.part')
+        try:
+            with os.fdopen(os.open(tmp,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600),'w',encoding='utf8') as f:f.write(content)
+            os.replace(tmp,path)
+        finally:tmp.unlink(missing_ok=True)
+    def inspect(p,sheet=None,options=None):
+        try:
+            with opened(p,sheet,options) as (vs,ss):return {'variables':[v.meta() for v in vs.values()],'sheets':ss}
+        except Problem:raise
+        except Exception as e:raise Problem('无法读取文件（请检查格式、表头或文件是否完整）：'+type(e).__name__) from e
+    def table_info(p,opts):
+        try:return preview_table(p,opts)
+        except (Problem,ValueError,TypeError,OSError) as e:
+            message=str(e)[:400] if isinstance(e,Problem) else '读取预览失败，请检查格式或参数（'+type(e).__name__+'）'
+            return {'kind':'excel' if p.suffix in ('.xls','.xlsx') else 'text','settings':opts,'sheets':[],'headers':[],'rows':[],'raw':[],'warnings':[],'error':message,'time_preview':None}
+    def inspect_uploaded(p,options=None):
+        opts=options or {}
+        if not is_table(p):return inspect(p)
+        tab=table_info(p,opts)
+        try:
+            if tab['error']:raise Problem(tab['error'])
+            info=inspect(p,options=tab['settings'])
+            return {**info,'table_import':tab,'import_required':False}
+        except Problem as e:
+            # The file remains private and selectable for manual encoding/header repair.
+            tab['error']=str(e)[:400]
+            return {'variables':[],'sheets':tab.get('sheets',[]),'table_import':tab,'import_required':True}
+    def finalize(ticket,name):
+        store.received(ticket)
+        if ticket.part.stat().st_size!=ticket.written:raise OSError('Incomplete disk write')
+        os.replace(ticket.part,ticket.final)
+        info=inspect_uploaded(ticket.final)
+        with store.lock:
+            if info.get('table_import') and not info.get('import_required'):
+                atomic_write(ticket.final.with_suffix('.json'),json.dumps(info['table_import']['settings'],ensure_ascii=False))
+            atomic_write(ticket.folder/(ticket.fid+'.name'),name)
+            store.finish(ticket)
+        return {'id':ticket.fid,'name':name,'bytes':ticket.written,**info}
+    async def save_stream(s,name,suffix,expected,stream,check_disconnect=None):
+        ticket=store.begin(s.folder,suffix,expected)
+        success=False
+        try:
+            start=time.monotonic()
+            with os.fdopen(os.open(ticket.part,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600),'wb') as fp:
+                it=stream.__aiter__()
+                while True:
+                    remain=policy.total_timeout-(time.monotonic()-start)
+                    if remain<=0:raise HTTPException(408,'上传超过允许时间；未保留残片')
+                    try:chunk=await asyncio.wait_for(anext(it),timeout=min(policy.idle_timeout,remain))
+                    except StopAsyncIteration:break
+                    except asyncio.TimeoutError:raise HTTPException(408,'上传等待超时；未保留残片')
+                    for i in range(0,len(chunk),1024**2):
+                        piece=chunk[i:i+1024**2];store.before_write(ticket,len(piece))
+                        written=await run_in_threadpool(fp.write,piece)
+                        if written!=len(piece):raise OSError('Incomplete disk write')
+                        store.recorded(ticket,len(piece))
+                await run_in_threadpool(fp.flush)
+            if check_disconnect and await check_disconnect():raise HTTPException(400,'上传中断，已清理临时文件')
+            ret=await run_in_threadpool(finalize,ticket,name)
+            if check_disconnect and await check_disconnect():raise HTTPException(400,'上传中断，已清理临时文件')
+            success=True;return ret
+        except ClientDisconnect:raise HTTPException(400,'上传中断，已清理临时文件')
+        except OSError as e:raise HTTPException(507,'写入存储失败；已清理临时文件') from e
+        finally:
+            if not success:store.abort(ticket)
     @app.get('/api/files')
     def files(r:Request):
-        f=session(r);return [{'id':p.stem,'name':p.read_text(encoding='utf8')} for p in sorted(f.glob('*.name'))]
+        with lease(r) as s:
+            return [{'id':p.stem,'name':p.read_text(encoding='utf8'),'bytes':resolve(s.folder,p.stem).stat().st_size} for p in sorted(s.folder.glob('*.name'))]
     @app.post('/api/upload')
     async def upload(r:Request):
-        f=session(r);name=unquote(r.headers.get('x-filename',''))
-        async with limits:
-            raw=await body(r,MAXFILE);return await run_in_threadpool(store,f,name,raw)
+        with lease(r) as s:
+            name,ext=safe_name(unquote(r.headers.get('x-filename','')))
+            try:expected=int(r.headers['content-length']) if 'content-length' in r.headers else None
+            except ValueError:raise HTTPException(400,'无效文件长度')
+            async with limits:return await save_stream(s,name,ext,expected,r.stream(),r.is_disconnected)
     @app.post('/api/sample/{sample}')
     async def sample(sample:str,r:Request):
-        f=session(r); candidates={'section':'section.nc','track':'track.csv','profile':'profile.mat','sheet':'stations.xlsx','quality':'audit.txt'};name=candidates.get(sample)
-        if not name:raise HTTPException(404)
-        async with limits:return await run_in_threadpool(store,f,name,(HERE/'samples'/name).read_bytes())
+        with lease(r) as s:
+            candidates={'section':'section.nc','track':'track.csv','profile':'profile.mat','sheet':'stations.xlsx','quality':'audit.txt'}
+            name=candidates.get(sample)
+            if not name:raise HTTPException(404)
+            p=HERE/'samples'/name
+            async def stream():
+                with open(p,'rb') as f:
+                    while True:
+                        a=await run_in_threadpool(f.read,1024**2)
+                        if not a:break
+                        yield a
+            async with limits:return await save_stream(s,name,p.suffix,p.stat().st_size,stream())
     @app.delete('/api/file/{fid}')
     def delete(fid:str,r:Request):
-        f=session(r);p=resolve(f,fid);p.unlink();(f/(fid+'.name')).unlink();return {'ok':True}
+        with lease(r) as s,store.lock:
+            if s.active>1:raise HTTPException(409,'当前会话仍有任务正在处理，稍后再移除此文件')
+            p=resolve(s.folder,fid);p.unlink();(s.folder/(fid+'.name')).unlink();p.with_suffix('.json').unlink(missing_ok=True);return {'ok':True}
     @app.get('/api/file/{fid}')
-    def read(fid:str,r:Request,sheet:str|None=None):return inspect(resolve(session(r),fid),sheet)
+    async def read(fid:str,r:Request,sheet:str|None=None):
+        with lease(r) as s:
+            p=resolve(s.folder,fid);opts=read_settings(p)
+            if sheet:opts={**opts,'sheet':sheet}
+            async with limits:return await run_in_threadpool(inspect_uploaded,p,opts)
+    @app.post('/api/file/{fid}/import-preview')
+    async def import_preview(fid:str,r:Request):
+        with lease(r) as s:
+            p=resolve(s.folder,fid)
+            if not is_table(p):raise Problem('此功能适用于 TXT、CSV、TSV、Excel')
+            opts=await obj(r)
+            async with limits:return await run_in_threadpool(table_info,p,opts)
+    @app.post('/api/file/{fid}/import-settings')
+    async def import_settings(fid:str,r:Request):
+        with lease(r) as s:
+            p=resolve(s.folder,fid)
+            if not is_table(p):raise Problem('此功能适用于表格文件')
+            opts=await obj(r)
+            def run():
+                info=inspect_uploaded(p,opts)
+                if info.get('import_required'):raise Problem(info['table_import']['error'])
+                with store.lock:
+                    # Unique file per session. Refuse concurrent configuration changes.
+                    if s.active>1:raise HTTPException(409,'请等待当前会话任务完成再应用导入设置')
+                    atomic_write(p.with_suffix('.json'),json.dumps(info['table_import']['settings'],ensure_ascii=False))
+                return info
+            async with limits:return await run_in_threadpool(run)
     @app.post('/api/file/{fid}/{op}')
     async def action(fid:str,op:str,r:Request):
-        p=resolve(session(r),fid);q=await obj(r)
-        def run():
-            try:
-                with opened(p,q.get('sheet')) as (vs,_):
-                    q['ranges']=resolve_bounds(vs,q)
-                    if op in ['plot','png']:
-                        spec,par=model(vs,q)
-                        return spec if op=='plot' else Response(png(par),media_type='image/png')
-                    n=q.get('var');v=vs.get(n)
-                    if not v:raise Problem('请选择目标变量')
-                    ranges=q.get('ranges',{});a=v.take(ranges)
-                    if op=='stats':return summarize(numeric(a,q.get('missing',[])),q.get('quantiles',[10,90]))
-                    if op=='preview':return {'shape':a.shape,'values':js(a.ravel()[:48])}
-                    if op=='time':return convert(a,q.get('time',{}),v.attrs)
-                    if op in ('csv','xlsx'):
-                        if a.size>250000:raise Problem('导出上限 25 万记录，请缩小选区')
-                        axis=[np.arange(d)[slice(*ranges.get(k,[0,d,1]))] for k,d in zip(v.dims,v.shape)]
-                        ix=np.indices(a.shape).reshape((len(a.shape),a.size)) if a.ndim else []
-                        df=pd.DataFrame({f'index:{d}':ax[i] for d,ax,i in zip(v.dims,axis,ix)})
-                        vals=a.ravel()
-                        if q.get('time',{}).get('enabled'):vals=convert(a,q['time'],v.attrs)['labels']
-                        elif q.get('missing'):vals=numeric(a,q['missing']).ravel()
-                        df['value']=[_safe_xl(s) for s in vals]
-                        if op=='csv':return Response(df.to_csv(index=False).encode('utf-8-sig'),media_type='text/csv')
-                        buf=io.BytesIO();df.to_excel(buf,index=False,engine='openpyxl');return Response(buf.getvalue(),media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
-                    raise HTTPException(404)
-            except (Problem,HTTPException):raise
-            except (ValueError,TypeError,IndexError,KeyError,OverflowError,OSError) as e:raise Problem('数据或参数无法处理：'+str(e)[:220]) from e
-        async with limits:return await run_in_threadpool(run)
+        with lease(r) as s:
+            p=resolve(s.folder,fid);q=await obj(r)
+            def run():
+                try:
+                    with opened(p,q.get('sheet'),read_settings(p)) as (vs,_):
+                        q['ranges']=resolve_bounds(vs,q)
+                        if op in ['plot','png']:
+                            spec,par=model(vs,q)
+                            return spec if op=='plot' else Response(png(par),media_type='image/png')
+                        n=q.get('var');v=vs.get(n)
+                        if not v:raise Problem('请选择目标变量')
+                        ranges=q.get('ranges',{});a=v.take(ranges)
+                        if op=='stats':return summarize(numeric(a,q.get('missing',[])),q.get('quantiles',[10,90]))
+                        if op=='preview':return {'shape':a.shape,'values':js(a.ravel()[:48])}
+                        if op=='time':return convert(a,q.get('time',{}),v.attrs)
+                        if op in ('csv','xlsx'):
+                            if a.size>250000:raise Problem('导出上限 25 万记录，请缩小选区')
+                            axis=[np.arange(d)[slice(*ranges.get(k,[0,d,1]))] for k,d in zip(v.dims,v.shape)]
+                            ix=np.indices(a.shape).reshape((len(a.shape),a.size)) if a.ndim else []
+                            df=pd.DataFrame({f'index:{d}':ax[i] for d,ax,i in zip(v.dims,axis,ix)})
+                            vals=a.ravel()
+                            if q.get('time',{}).get('enabled'):vals=convert(a,q['time'],v.attrs)['labels']
+                            elif q.get('missing'):vals=numeric(a,q['missing']).ravel()
+                            df['value']=[_safe_xl(s) for s in vals]
+                            if op=='csv':return Response(df.to_csv(index=False).encode('utf-8-sig'),media_type='text/csv')
+                            buf=io.BytesIO();df.to_excel(buf,index=False,engine='openpyxl');return Response(buf.getvalue(),media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+                        raise HTTPException(404)
+                except (Problem,HTTPException):raise
+                except (ValueError,TypeError,IndexError,KeyError,OverflowError,OSError) as e:raise Problem('数据或参数无法处理：'+str(e)[:220]) from e
+            async with limits:return await run_in_threadpool(run)
     app.mount('/',StaticFiles(directory=HERE/'static',html=True),name='studio');return app

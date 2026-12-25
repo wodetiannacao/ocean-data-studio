@@ -24,7 +24,7 @@ def launch():
     pwd=secrets.token_urlsafe(24)
     with tempfile.TemporaryDirectory(prefix='OceanStudio-') as wd,socket.socket() as sock:
         sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
-        srv=uvicorn.Server(uvicorn.Config(create_app(pwd,wd),log_config=None,access_log=False));t=threading.Thread(target=srv.run,kwargs={'sockets':[sock]},daemon=True);t.start()
+        srv=uvicorn.Server(uvicorn.Config(create_app(pwd,wd,desktop=True),log_config=None,access_log=False));t=threading.Thread(target=srv.run,kwargs={'sockets':[sock]},daemon=True);t.start()
         for _ in range(250):
             if srv.started:break
             if not t.is_alive():break
@@ -44,7 +44,7 @@ def selftest(out):
             if not (HERE/asset).is_file():raise RuntimeError('Missing packaged '+asset)
         with tempfile.TemporaryDirectory() as wd,socket.socket() as sock:
             sock.bind(('127.0.0.1',0));port=sock.getsockname()[1];pwd=secrets.token_urlsafe(24)
-            server=uvicorn.Server(uvicorn.Config(create_app(pwd,wd),access_log=False,log_config=None))
+            server=uvicorn.Server(uvicorn.Config(create_app(pwd,wd,desktop=True),access_log=False,log_config=None))
             thr=threading.Thread(target=server.run,kwargs={'sockets':[sock]},daemon=True);thr.start()
             try:
                 for _ in range(300):
@@ -54,7 +54,7 @@ def selftest(out):
                 def request(p,data=None):
                     r=urllib.request.Request(f'http://127.0.0.1:{port}/'+p,data=json.dumps(data).encode() if data is not None else None, headers={'X-Ocean-Request':'1','Content-Type':'application/json'})
                     with browser.open(r,timeout=20) as res:return res.read()
-                assert b'Ocean Data Studio' in request('');request('api/login',{'password':pwd});fid=json.loads(request('api/sample/section',{}))['id']
+                assert b'Ocean Data Studio' in request('');request('api/login',{'password':pwd});status=json.loads(request('api/status'));assert status['desktop'] and status['ttl_hours'] is None and status['max_file']==0;fid=json.loads(request('api/sample/section',{}))['id']
                 cfg={'x':'time','y':'depth','z':'temperature','mode':'heat','time':{'enabled':True},'options':{'render_style':'both','cmap':'OceanThermal','color_range':'manual','vmin':12,'vmax':28,'contour_type':'values','contour_values':'14,18,22,26','smooth':'gaussian','smooth_x':2,'smooth_y':10,'refine_mode':'step','step_x':.5,'step_y':3}}
                 plot=json.loads(request(f'api/file/{fid}/plot',cfg));meta=plot['display']
                 assert meta['shape']==[101,191] and meta['raw_missing']==20
@@ -62,10 +62,14 @@ def selftest(out):
                 assert meta['step_x']==.5 and meta['step_y']==3 and meta['x_unit']=='h' and meta['y_unit']=='m'
                 pic=request(f'api/file/{fid}/png',cfg);assert pic[:8]==bytes.fromhex('89504e470d0a1a0a')
                 stats=json.loads(request(f'api/file/{fid}/stats',{'var':'temperature'}));assert stats['valid']==2476 and stats['missing']==20
+                sid=json.loads(request('api/sample/sheet',{}))['id']
+                setup={'sheet':'外海','header_line':1,'data_start':2,'time_mode':'column','time_column':'time','time_format':'auto'}
+                preview=json.loads(request(f'api/file/{sid}/import-preview',setup));assert not preview['error'] and preview['time_preview']['invalid']==0
+                lookup=json.loads(request(f'api/file/{sid}/import-settings',setup));assert any(v['name']=='导入时间' for v in lookup['variables'])
                 request('api/logout',{})
             finally:server.should_exit=True;thr.join(8)
         from ocean import __version__
-        out.write_text('PASS: v'+__version__+' runtime, storage, frontend, NC, enhanced contour/color/smoothing/independent physical refinement, PNG and unmodified raw statistics',encoding='utf8')
+        out.write_text('PASS: v'+__version__+' runtime, storage, frontend, NC, enhanced contour/color/smoothing/independent physical refinement, PNG, unmodified raw statistics and Excel import preview/derived-time settings',encoding='utf8')
     except Exception:
         out.write_text(traceback.format_exc(),encoding='utf8');raise
 if __name__=='__main__':

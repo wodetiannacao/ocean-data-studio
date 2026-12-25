@@ -56,43 +56,18 @@ def add_array(out,name,a,attrs=None,dims=None):
 def _xlsx_guard(path):
     with zipfile.ZipFile(path) as z:
         if len(z.infolist())>3000 or sum(x.file_size for x in z.infolist())>MAX_UNPACK:raise Problem('工作簿解压后超过安全限制')
-def _table(path,out,sheet):
-    ext=path.suffix.lower(); sheets=[]
-    if ext in ['.xlsx','.xls']:
-        if ext=='.xlsx':_xlsx_guard(path)
-        if ext=='.xls':
-            import xlrd
-            b=xlrd.open_workbook(path,on_demand=True)
-            try:
-                sheets=b.sheet_names()
-                if sheet and sheet not in sheets:raise Problem('工作表不存在')
-                tab=b.sheet_by_name(sheet or sheets[0])
-                if tab.nrows*tab.ncols>MAX_CELLS:raise Problem('工作表过大')
-                def xval(v):
-                    if v.ctype==xlrd.XL_CELL_DATE:return xlrd.xldate_as_datetime(v.value,b.datemode)
-                    if v.ctype in (xlrd.XL_CELL_EMPTY,xlrd.XL_CELL_BLANK,xlrd.XL_CELL_ERROR):return None
-                    return v.value
-                if not tab.nrows:raise Problem('工作表为空')
-                df=pd.DataFrame([[xval(cell) for cell in tab.row(i)] for i in range(1,tab.nrows)],columns=[str(xval(cell)) for cell in tab.row(0)])
-                if not df.columns.is_unique:raise Problem('请为重复表头设置唯一名称')
-            finally:b.release_resources()
-        else:
-            with pd.ExcelFile(path,engine='openpyxl') as book:
-                sheets=book.sheet_names
-                if sheet and sheet not in sheets:raise Problem('工作表不存在')
-                df=pd.read_excel(book,sheet_name=sheet or sheets[0],nrows=MAX_CELLS+1)
-    else:
-        raw=path.read_bytes()
-        try:t=raw.decode('utf-8-sig')
-        except UnicodeDecodeError:t=raw.decode('gb18030')
-        try:sep=csv.Sniffer().sniff(t[:8192],delimiters=',\t;|').delimiter
-        except csv.Error:sep=r'\s+' if any(' ' in q.strip() for q in t[:8192].splitlines()[:2]) else ','
-        df=pd.read_csv(io.StringIO(t),sep=sep,skipinitialspace=True)
-    if df.size>MAX_CELLS:raise Problem('表格超过 100 万单元格，请先按文件拆分')
+def _table(path,out,sheet,settings=None):
+    from .tableio import read_table,derived_time,time_name
+    opts=dict(settings or {})
+    if sheet:opts['sheet']=sheet
+    df,cfg,sheets=read_table(path,opts)
     for n in df:
         a=df[n].to_numpy()
         if a.dtype.kind=='O':a=df[n].map(lambda x: None if pd.isna(x) else str(x)).to_numpy()
         add_array(out,str(n),a,dims=['record'])
+    if cfg['time_mode']!='none':
+        name=time_name(df)
+        out[name]=Var(name,['record'],(len(df),),'object',{'standard_name':'time','long_name':'导入时派生的时间坐标（原列保留）'},lambda ix:derived_time(df.iloc[ix[0]],cfg))
     return sheets
 
 def _classic(path,out):
@@ -148,7 +123,7 @@ def _hmat(path,out,stack):
     walk(f,'',0,set())
 
 @contextlib.contextmanager
-def opened(path,sheet=None):
+def opened(path,sheet=None,settings=None):
     path=Path(path); ext=path.suffix.lower();out={};sheets=[]
     with contextlib.ExitStack() as stack:
         if ext in ['.nc','.nc4','.cdf','.mat']:stack.enter_context(NATIVE_READ_LOCK)
@@ -165,7 +140,7 @@ def opened(path,sheet=None):
         elif ext=='.mat':
             import h5py
             _hmat(path,out,stack) if h5py.is_hdf5(path) else _classic(path,out)
-        elif ext in ['.txt','.csv','.tsv','.xlsx','.xls']:sheets=_table(path,out,sheet)
+        elif ext in ['.txt','.csv','.tsv','.xlsx','.xls']:sheets=_table(path,out,sheet,settings)
         else:raise Problem('格式不支持')
         if not out:raise Problem('未找到可用变量')
         yield out,sheets

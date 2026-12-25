@@ -45,10 +45,11 @@ jobs:
         shell: bash
         run: |
           export OCEAN_PASSWORD="$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
-          trap 'docker compose down' EXIT
+          trap 'docker compose down -v' EXIT
           docker compose config --quiet
           docker compose up -d --build
           python3 scripts/container_smoke.py
+          docker compose exec -T -e OCEAN_TEST_LARGE=1 ocean python - < scripts/container_smoke.py
   windows-x64:
     runs-on: windows-2025
     timeout-minutes: 30
@@ -65,7 +66,7 @@ jobs:
         run: ./scripts/build-windows.ps1
       - uses: actions/upload-artifact@v4
         with:
-          name: OceanDataStudio-0.2.0-Windows-x64
+          name: OceanDataStudio-0.3.0-Windows-x64
           retention-days: 7
           if-no-files-found: error
           path: |
