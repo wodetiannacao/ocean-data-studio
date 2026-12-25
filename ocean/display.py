@@ -57,6 +57,50 @@ def axis_scale(a,unit='',override='auto',time_seconds=False):
     if override!='auto':raise Problem('未知尺度单位')
     return np.arange(len(a),dtype='f8'),'样本'
 
+def recommend_axis(a,unit='',override='auto',time_seconds=False,method='gaussian',level='light',other_size=1):
+    """Suggest a physical scale without applying a filter or guessing units.
+
+    Width is sigma for Gaussian, or the full centered window for moving
+    average. The scale is based on real selected coordinate spacings, not
+    an assumed sampling schedule or a linearly refined display grid.
+    """
+    result=dict(enabled=False,width=0.,unit=None,spacing=None,reason='',coordinate_valid=False)
+    try:
+        a=orient_axis(a)
+        if len(a)<2:raise Problem('少于两个实际坐标，无法计算间距')
+    except Problem as e:
+        result['reason']=str(e);return result
+    result['coordinate_valid']=True
+    if a[0]>a[-1]:a=a[::-1]
+    try:q,u=axis_scale(a,unit,override,time_seconds)
+    except Problem as e:
+        result['reason']=str(e);return result
+    result['unit']=u
+    if u=='样本' and override!='samples':
+        result['reason']='坐标物理单位未知；如需按样本点平滑，请明确选择样本点尺度';return result
+    d=np.abs(np.diff(q));good=d[np.isfinite(d)&(d>0)]
+    if good.size!=d.size or not good.size:
+        result['coordinate_valid']=False
+        result['reason']='物理坐标间距无效或精度不足，停止自动建议';return result
+    spacing=float(np.median(good))
+    mult={('gaussian','light'):1,('gaussian','moderate'):2,('mean','light'):3,('mean','moderate'):5}.get((method,level))
+    if mult is None:raise Problem('未知自动平滑方式或程度')
+    width=spacing*mult
+    if not np.isfinite(width) or width<=0:
+        result['reason']='推荐尺度超出数值范围';return result
+    result['spacing']=spacing
+    if method=='gaussian':
+        # The actual filter uses this same bound before applying its mask and
+        # gap barriers. Don't recommend a window it would reject.
+        radius=3*width
+        left=np.searchsorted(q,q-radius,side='left');right=np.searchsorted(q,q+radius,side='right')
+        if int(np.sum(right-left))*int(other_size)>WORK_LIMIT:
+            result['reason']='建议窗口的计算量超过安全上限，请缩小选区或增大维度步长';return result
+    result.update(enabled=True,width=float(width),
+                  reason=f'所选坐标相邻间距中位数 × {mult}；'+('高斯σ' if method=='gaussian' else '居中窗口全宽'))
+    if u=='样本':result['reason']+='（明确按样本点，不代表物理距离）'
+    return result
+
 def smooth_axis(z,coord,breaks,axis,method,width):
     if width<=0:return z.copy()
     # Treat even isolated missing cells as a hard barrier along each axis.

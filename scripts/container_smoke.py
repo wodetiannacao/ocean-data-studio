@@ -36,6 +36,15 @@ assert json.loads(request('/api/file/'+reopen['id']+'/stats',{'var':'temperature
 print('PASS: actual 600 DPI PNG 6000x3360 and structured CSV conversion/reimport with preserved dimensions and raw statistics')
 stats=json.loads(request(f'/api/file/{fid}/stats',{'var':'temperature'}))
 assert stats['valid']==2476 and stats['missing']==20
+auto=json.loads(request(f'/api/file/{fid}/auto-smooth',{**cfg,'method':'gaussian','level':'light'}));assert auto['smooth_x']==1 and auto['smooth_y']==10
+qc=json.loads(request(f'/api/file/{fid}/quality/preview',{'var':'temperature','coordinate':'time','coordinate_kind':'time','interval_unit':'h','nominal_interval':1}))
+assert qc['summary']['missing']==20 and qc['nominal']['absent_slots']==0
+calc={'method':'anomaly','var':'temperature','time_var':'time','baseline_start':'2025-04-01 00:00:00','baseline_end':'2025-04-01 05:00:00','min_samples':3}
+deriv=json.loads(request(f'/api/file/{fid}/calculate/save',calc));assert deriv['summary']['details']['baseline_records']==6
+comp={'panels':[{'id':fid,'config':cfg},{'id':deriv['id'],'config':{**cfg,'z':'temperature_anomaly'}}],'layout':{'rows':2,'cols':1,'share_time':True,'share_depth':True}}
+assert json.loads(request('/api/composite/preview',comp))['layout']['xaxis2']['matches']=='x'
+png=request('/api/composite/png',{**comp,'export':{'dpi':300,'width':6,'height':4}});assert struct.unpack('>II',png[16:24])==(1800,1200)
+print('PASS: QC nominal slots versus missing values, independent baseline anomaly new NC, actual shared-axis composite PNG')
 if os.getenv('OCEAN_TEST_LARGE')=='1':
     import tempfile,netCDF4 as nc,numpy as np
     from pathlib import Path

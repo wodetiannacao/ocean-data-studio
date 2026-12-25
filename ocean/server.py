@@ -1,7 +1,7 @@
 """Single-worker authenticated API. Stream uploads into private disk storage."""
 from __future__ import annotations
 import zipfile
-import asyncio,hmac,io,json,os,re,shutil,tempfile,time
+import asyncio,hmac,io,json,os,re,shutil,tempfile,time,csv
 from contextlib import asynccontextmanager,contextmanager,ExitStack
 from pathlib import Path
 from urllib.parse import urlsplit,unquote
@@ -324,6 +324,119 @@ def create_app(password=None,root=None,*,desktop=False,policy=None,clock=time.ti
             try:
                 async with limits:return await run_in_threadpool(run)
             except (ValueError,TypeError,OSError,KeyError,OverflowError) as e:raise Problem('格式转换失败：'+str(e)[:180])
+    def generated_response(s, fid, suffix, tag, binary, q):
+        if q.get('save_mode')=='desktop':
+            if not saves:raise Problem('网页端请使用浏览器下载')
+            path=result_path(s,suffix)
+            try:
+                with store.lock:store._disk(len(binary))
+                with open(path,'xb') as fp:fp.write(binary)
+                return deliver(path,result_name(s,fid,suffix,tag),q)
+            except BaseException:path.unlink(missing_ok=True);raise
+        media={'png':'image/png','csv':'text/csv','json':'application/json'}.get(suffix,'application/octet-stream')
+        return Response(binary,media_type=media)
+    @app.post('/api/composite/{op}')
+    async def composite(op:str,r:Request):
+        from .composite import composite_model,composite_png
+        with lease(r) as s:
+            q=await obj(r)
+            def run():
+                panels=q.get('panels')
+                if not isinstance(panels,list) or not 1<=len(panels)<=6:raise Problem('请选择1至6个子图')
+                plots=[];first=None
+                for item in panels:
+                    if not isinstance(item,dict) or not isinstance(item.get('config'),dict):raise Problem('子图参数无效')
+                    fid=item.get('id')
+                    if not isinstance(fid,str):raise Problem('子图数据集无效')
+                    p=resolve(s.folder,fid);first=first or fid
+                    c=dict(item['config'])
+                    with opened(p,c.get('sheet'),read_settings(p)) as (vs,_):
+                        c['ranges']=resolve_bounds(vs,c);plots.append(model(vs,c))
+                settings=q.get('layout',{})
+                spec,prepared=composite_model(plots,settings)
+                if op=='preview':return spec
+                if op=='png':return generated_response(s,first,'png','composite',composite_png(prepared,q.get('export')),q)
+                raise HTTPException(404)
+            try:
+                async with limits:return await run_in_threadpool(run)
+            except (ValueError,TypeError,KeyError,IndexError,OverflowError,OSError) as e:raise Problem('组合绘图：'+str(e)[:220]) from e
+    def quality_csv(result):
+        # A long report preserves independent summary fields, event rows and
+        # metadata without inventing a cross-product of different record axes.
+        buf=io.StringIO(newline='');w=csv.writer(buf);w.writerow(['section','record','field','value'])
+        def descend(section,obj,path='',row=''):
+            if isinstance(obj,dict):
+                for k,v in obj.items():descend(section,v,f'{path}.{k}' if path else str(k),row)
+            elif isinstance(obj,list):
+                for i,v in enumerate(obj):descend(section,v,path,i+1 if row=='' else f'{row}.{i+1}')
+            else:w.writerow([_safe_xl(section),row,_safe_xl(path),_safe_xl(obj)])
+        for k,v in result.items():descend(k,v)
+        return buf.getvalue().encode('utf-8-sig')
+    @app.post('/api/file/{fid}/quality/{op}')
+    async def quality_route(fid:str,op:str,r:Request):
+        from .quality import check
+        with lease(r) as s:
+            p=resolve(s.folder,fid);q=await obj(r)
+            def run():
+                with opened(p,q.get('sheet'),read_settings(p)) as (vs,_):
+                    q['ranges']=resolve_bounds(vs,q)
+                    result=check(vs,q)
+                if op=='preview':return result
+                if op=='csv':return generated_response(s,fid,'csv','quality',quality_csv(result),q)
+                if op=='json':return generated_response(s,fid,'json','quality',json.dumps(result,ensure_ascii=False,allow_nan=False,indent=2).encode('utf8'),q)
+                raise HTTPException(404)
+            try:
+                async with limits:return await run_in_threadpool(run)
+            except (ValueError,TypeError,KeyError,IndexError,OverflowError,OSError) as e:raise Problem('数据质检：'+str(e)[:220]) from e
+    @app.post('/api/file/{fid}/calculate/{op}')
+    async def calculate_route(fid:str,op:str,r:Request):
+        from .calculations import calculate
+        from .exchange import build_arrays,write_nc,MAX_NATIVE_VALUES,MAX_BYTES
+        with lease(r) as s:
+            p=resolve(s.folder,fid);q=await obj(r)
+            def run():
+                with opened(p,q.get('sheet'),read_settings(p)) as (vs,_):
+                    # Calculation coordinate mapping is distinct from the
+                    # display-coordinate selection filters.
+                    q['ranges']=resolve_bounds(vs,{**q,'coordinates':q.get('filters',[])})
+                    result,summary=calculate(vs,q)
+                    preview=[v.meta() for v in result.values()]
+                    size=sum(int(np.prod(v.shape,dtype=object)) for v in result.values())
+                    if size>MAX_NATIVE_VALUES:raise Problem('派生结果超过100万值上限，请缩小选区')
+                    if op=='preview':return {'variables':preview,'summary':summary,'total_values':size}
+                    if op!='save':raise HTTPException(404)
+                    meta,arrays=build_arrays(result,{'_source_format':'nc'},{'variables':[{'name':v.name} for v in result.values()],'warnings':['独立派生变量；原始文件未修改']})
+                    meta['calculation']={'method':q.get('method'),'summary':summary}
+                path=result_path(s,'nc');ticket=None
+                try:
+                    with store.lock:store._disk(min(MAX_BYTES,max(4*1024**2,size*20)))
+                    write_nc(path,meta,arrays)
+                    count=path.stat().st_size
+                    if count>128*1024**2:raise Problem('派生文件超过128 MiB安全范围')
+                    name=result_name(s,fid,'nc','derived-'+q['method'])
+                    ticket=store.begin(s.folder,'.nc',count);store.before_write(ticket,count)
+                    os.replace(path,ticket.part);store.recorded(ticket,count)
+                    info=finalize(ticket,name)
+                    return {**info,'summary':summary}
+                except BaseException:
+                    if ticket:store.abort(ticket)
+                    raise
+                finally:path.unlink(missing_ok=True)
+            try:
+                async with limits:return await run_in_threadpool(run)
+            except (ValueError,TypeError,KeyError,IndexError,OverflowError,OSError) as e:raise Problem('海洋计算：'+str(e)[:220]) from e
+    @app.post('/api/file/{fid}/auto-smooth')
+    async def auto_smooth(fid:str,r:Request):
+        from .figures import recommend_smoothing
+        with lease(r) as s:
+            p=resolve(s.folder,fid);q=await obj(r)
+            def run():
+                with opened(p,q.get('sheet'),read_settings(p)) as (vs,_):
+                    q['ranges']=resolve_bounds(vs,q)
+                    return recommend_smoothing(vs,q,q.get('level','light'),q.get('method','gaussian'))
+            try:
+                async with limits:return await run_in_threadpool(run)
+            except (ValueError,TypeError,KeyError,IndexError,OverflowError,OSError) as e:raise Problem('自动平滑：'+str(e)[:220]) from e
     @app.post('/api/file/{fid}/{op}')
     async def action(fid:str,op:str,r:Request):
         with lease(r) as s:

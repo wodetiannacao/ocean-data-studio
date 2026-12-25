@@ -83,10 +83,20 @@ def selftest(out):
                 setup={'sheet':'外海','header_line':1,'data_start':2,'time_mode':'column','time_column':'time','time_format':'auto'}
                 preview=json.loads(request(f'api/file/{sid}/import-preview',setup));assert not preview['error'] and preview['time_preview']['invalid']==0
                 lookup=json.loads(request(f'api/file/{sid}/import-settings',setup));assert any(v['name']=='导入时间' for v in lookup['variables'])
+                auto=json.loads(request(f'api/file/{fid}/auto-smooth',{**cfg,'method':'gaussian','level':'light'}));assert auto['smooth_x']==1 and auto['smooth_y']==10
+                qc=json.loads(request(f'api/file/{fid}/quality/preview',{'var':'temperature','coordinate':'time','coordinate_kind':'time','interval_unit':'h','nominal_interval':1}))
+                assert qc['summary']['missing']==20 and qc['nominal']['absent_slots']==0
+                calculation={'method':'anomaly','var':'temperature','time_var':'time','baseline_start':'2025-04-01 00:00:00','baseline_end':'2025-04-01 05:00:00','min_samples':3}
+                derivative=json.loads(request(f'api/file/{fid}/calculate/save',calculation))
+                did=derivative['id'];assert derivative['summary']['details']['baseline_records']==6
+                x={**cfg,'z':'temperature_anomaly'}
+                combo={'panels':[{'id':fid,'config':cfg},{'id':did,'config':x}],'layout':{'rows':2,'cols':1,'share_time':True,'share_depth':True}}
+                composite=json.loads(request('api/composite/preview',combo));assert composite['layout']['xaxis2']['matches']=='x'
+                image=request('api/composite/png',{**combo,'export':{'dpi':300,'width':6,'height':4}});assert struct.unpack('>II',image[16:24])==(1800,1200)
                 request('api/logout',{})
             finally:server.should_exit=True;thr.join(8)
         from ocean import __version__
-        out.write_text('PASS: v'+__version__+' runtime, storage, frontend, NC, enhanced contour/color/smoothing/independent physical refinement, 600 DPI PNG, native save callbacks (synthetic destination), conversion roundtrip, unmodified raw statistics and Excel import preview/derived-time settings',encoding='utf8')
+        out.write_text('PASS: v'+__version__+' runtime, storage, frontend, NC, enhanced contour/color/smoothing/independent physical refinement, 600 DPI PNG, native save callbacks (synthetic destination), conversion roundtrip, auto smoothing + quality + independent anomaly + shared-axis composite PNG, unmodified raw statistics and Excel import preview/derived-time settings',encoding='utf8')
     except Exception:
         out.write_text(traceback.format_exc(),encoding='utf8');raise
 if __name__=='__main__':
