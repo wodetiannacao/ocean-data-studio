@@ -11,3 +11,7 @@ artifacts/
 ocean/static/vendor/
 ocean/maps/
 ocean/samples/
+.env.*
+*.log
+*.pem
+*.key

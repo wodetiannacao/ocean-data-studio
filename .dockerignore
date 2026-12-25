@@ -5,3 +5,10 @@ dist
 build
 artifacts
 __pycache__
+.env
+.env.*
+.test-tools
+.test-browser
+ocean/static/vendor
+ocean/maps
+ocean/samples

@@ -12,6 +12,9 @@ on:
       - 'package*.json'
       - 'packaging/**'
       - 'OceanStudio.spec'
+      - 'Dockerfile'
+      - 'compose.yaml'
+      - '.dockerignore'
       - '.github/workflows/package.yml'
 permissions:
   contents: read
@@ -33,6 +36,19 @@ jobs:
       - run: python scripts/make_samples.py && python -m unittest discover -s tests -v
       - run: python -m playwright install --with-deps chromium
       - run: CHROME_BIN="$(python -c 'from playwright.sync_api import sync_playwright; p=sync_playwright().start(); print(p.chromium.executable_path); p.stop()')" python scripts/browser_smoke.py
+  web-container:
+    runs-on: ubuntu-latest
+    timeout-minutes: 16
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate and test the private Docker Compose deployment
+        shell: bash
+        run: |
+          export OCEAN_PASSWORD="$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
+          trap 'docker compose down' EXIT
+          docker compose config --quiet
+          docker compose up -d --build
+          python3 scripts/container_smoke.py
   windows-x64:
     runs-on: windows-2025
     timeout-minutes: 30
@@ -49,10 +65,14 @@ jobs:
         run: ./scripts/build-windows.ps1
       - uses: actions/upload-artifact@v4
         with:
-          name: OceanDataStudio-Windows-x64
+          name: OceanDataStudio-0.2.0-Windows-x64
           retention-days: 7
           if-no-files-found: error
           path: |
             dist/*-portable.zip
             dist/*-Setup.exe
             dist/frozen-smoke.txt
+            dist/portable-smoke.txt
+            dist/installed-smoke.txt
+            dist/SHA256SUMS.txt
+            dist/package-manifest.json

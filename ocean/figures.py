@@ -1,9 +1,14 @@
-import io,threading
+"""Shared scientific rendering model. Preview and PNG use the same display arrays."""
+from __future__ import annotations
+import io,threading,re
+from datetime import datetime,timedelta,timezone
 import numpy as np
 from .data import Problem,numeric
 from .timeaxis import convert
+from .display import process_grid,orient_axis,gaps,fine_axis,number,GRID_LIMIT
+from .colors import colorstyle,contour_values
 LOCK=threading.Lock()
-CMAPS={'Viridis':'viridis','Cividis':'cividis','RdBu':'RdBu','Turbo':'turbo','Blues':'Blues'}
+
 def js(a):
     def val(x):
         if isinstance(x,list):return [val(y) for y in x]
@@ -11,26 +16,82 @@ def js(a):
         if isinstance(x,(int,float,np.number)):return float(x) if np.isfinite(x) else None
         return str(x)
     return val(np.asarray(a).tolist())
+
+def time_label_factory(sec,labels,meta,cfg):
+    original=dict(zip(map(float,sec),map(str,labels)))
+    cal=meta['calendar']
+    other=cal not in ('standard','gregorian','proleptic_gregorian')
+    if other:
+        import cftime
+        def format_one(s):
+            return original.get(float(s)) or cftime.num2date(float(s),'seconds since 1970-01-01',calendar=cal).isoformat()
+    else:
+        start=datetime.fromisoformat(str(labels[0]))
+        tz=None
+        zone=cfg.get('zone') or cfg.get('source_zone')
+        if zone:
+            from zoneinfo import ZoneInfo
+            tz=ZoneInfo(zone)
+        def format_one(s):
+            if float(s) in original:return original[float(s)]
+            if start.tzinfo:
+                return datetime.fromtimestamp(float(s),tz or start.tzinfo).isoformat(timespec='seconds')
+            return (start+timedelta(seconds=float(s)-float(sec[0]))).isoformat(timespec='seconds')
+    return format_one,other
+
+def geometry(x,y,z,levels,style,filled):
+    """ContourPy is Matplotlib's installed contour engine. Disable corner masking:
+    a cell needs all four vertices observed/valid. Return the same paths to both renderers.
+    """
+    import contourpy
+    if min(z.shape)<2:return [],[],[]
+    cg=contourpy.contour_generator(x=x,y=y,z=np.ma.masked_invalid(z),corner_mask=False,line_type='Separate',fill_type='OuterOffset')
+    lines=[];bands=[];labels=[];cost=0
+    for level in levels:
+        paths=cg.lines(float(level));lines.append((float(level),paths))
+        cost+=sum(len(p) for p in paths)
+        if paths:
+            # Label a substantial segment, avoiding tiny isolated closed loops.
+            sx=max(float(np.ptp(x)),1e-12);sy=max(float(np.ptp(y)),1e-12)
+            def arc(p):return np.r_[0.,np.cumsum(np.hypot(np.diff(p[:,0])/sx,np.diff(p[:,1])/sy))]
+            best=max(paths,key=lambda p:arc(p)[-1]);d=arc(best)
+            if d[-1]>.035:
+                i=int(np.searchsorted(d,d[-1]*.52));labels.append((float(best[i,0]),float(best[i,1]),float(level)))
+    if filled:
+        edges,colors=style.bins()
+        for i,c in enumerate(colors):
+            # Out-of-range values are color-clipped, never deleted from z.
+            low=-np.inf if i==0 else float(edges[i])
+            high=np.inf if i==len(colors)-1 else float(edges[i+1])
+            polys,offsets=cg.filled(low,high)
+            cost+=sum(len(p) for p in polys)
+            if cost>350000:raise Problem('填色多边形超过显示上限；请缩小选区或减少色阶')
+            if polys:bands.append((c,polys,offsets))
+    if cost>350000:raise Problem('等值线几何超过显示上限；请缩小选区')
+    return lines,bands,labels
+
 def model(vars,c):
     timeta=None
-    mode=c.get('mode','line'); ranges=c.get('ranges',{});miss=c.get('missing',[]); opts=c.get('options',{})
+    mode=c.get('mode','line');ranges=c.get('ranges',{});miss=c.get('missing',[]);opts=c.get('options',{})
     def get(k):
         nonlocal timeta
         n=c.get(k)
         if n not in vars:raise Problem('请选择 '+k.upper()+' 变量')
         v=vars[n];a=v.take(ranges)
         if k=='x' and c.get('time',{}).get('enabled',False):
+            # Mask explicitly declared missing times before parsing them.
+            if miss and np.asarray(a).dtype.kind in 'iuf':a=numeric(a,miss)
             timeta=convert(a,c['time'],v.attrs)
-            return np.asarray(timeta['labels'],dtype=object).reshape(a.shape)
+            return np.asarray(timeta['seconds'],dtype='f8').reshape(a.shape)
         return numeric(a,miss)
     def line(a):
         a=np.squeeze(a)
         if a.ndim>1:raise Problem('此图需要一维序列，请在选区中固定其他维度为 1 个索引')
         return a.reshape(-1)
     def limit(n):
-        if n>150000:raise Problem('显示上限 15 万点；请使用维度步长减采样，统计不受此显示上限影响')
+        if n>GRID_LIMIT:raise Problem('显示上限 15 万点；请使用维度步长减采样，统计不受此显示上限影响')
     if mode not in ('line','scatter','profile','ts','track','map','heat','contour','vector'):raise Problem('未知图型')
-    x=line(get('x'));y=line(get('y'));z=None;u=None;v=None
+    x=line(get('x'));y=line(get('y'));z=None;u=None;v=None;vec=None
     if mode in ('heat','contour') or (mode=='map' and c.get('z')):
         z=get('z').squeeze();limit(z.size)
         orient=c.get('transpose','auto')
@@ -47,59 +108,100 @@ def model(vars,c):
             u=line(get('u'));v=line(get('v'))
             if not(len(u)==len(v)==len(x)):raise Problem('坐标与 U/V 必须在相同采样位置')
             if len(x)>3000:raise Problem('矢量图最多 3000 个箭头，请增加维度步长')
-    timeplot=None; calendar_axis=False
-    if timeta:
-        sec=np.asarray(timeta['seconds'],dtype='f8')
-        calendar_axis=timeta['calendar'] not in ('standard','gregorian','proleptic_gregorian')
-        if not np.isfinite(sec).all():raise Problem('X 坐标含无效时间，请用选区剔除无效坐标；未生成虚构时间')
-        if z is not None and (np.any(np.diff(sec)<=0) or np.any(~np.isfinite(y))):raise Problem('格点图要求时间严格递增、纵坐标有效')
-        orig_x=x.copy();orig_sec=sec.copy()
-        # Insert only blank display columns at long gaps, never fabricate observations.
-        gaps=np.flatnonzero(np.diff(sec)>3*timeta['median_seconds']) if timeta['median_seconds'] else []
-        if len(gaps) and mode in ('line','heat','contour'):
-            from datetime import datetime,timedelta
-            from bisect import bisect_left
-            xlist=[]; slist=[]; pick=[];gapset=set(gaps)
-            for i in range(len(x)):
-                xlist.append(x[i]);slist.append(sec[i]);pick.append(i)
-                if i not in gapset:continue
-                for ns in [sec[i]+timeta['median_seconds'],sec[i+1]-timeta['median_seconds']]:
-                    label=ns if calendar_axis else (datetime.fromisoformat(str(x[i]))+timedelta(seconds=ns-sec[i])).isoformat(timespec='seconds')
-                    xlist.append(label);slist.append(ns);pick.append(-1)
-            x=np.asarray(xlist,dtype='O');sec=np.asarray(slist);pick=np.asarray(pick)
-            if z is None:y=np.where(pick>=0,y[np.maximum(pick,0)],np.nan)
-            else:
-                z=z[:,np.maximum(pick,0)].copy();z[:,pick<0]=np.nan
-        ii=np.unique(np.linspace(0,len(orig_sec)-1,min(len(orig_sec),6),dtype=int))
-        tick=(orig_sec[ii],[str(orig_x[i]).replace('T',' ') for i in ii]);timeplot=(sec,tick)
-        if calendar_axis:x=sec
-    cm=opts.get('cmap','Viridis');cm=cm if cm in CMAPS else 'Viridis'
+    def units(k):
+        n=c.get(k,'');return vars[n].attrs.get('units','') if n in vars else ''
     def label(k):
-        n=c.get(k,'');unit=vars[n].attrs.get('units','') if n in vars else ''
-        return (n+(f' ({unit})' if unit else ''))
-    title=str(opts.get('title',''))[:140]; xlabel=str(opts.get('xlabel','') or label('x'))[:100]; ylabel=str(opts.get('ylabel','') or label('y'))[:100]
-    rev=bool(opts.get('reverse_y',mode in ('profile','heat','contour'))); dark='#0b7883'; marker={'size':6,'color':dark}
-    data=[];ann=[];vec=None
+        n=c.get(k,'');unit=units(k)
+        pretty={'time':'时间','depth':'深度','temperature':'温度','temp':'温度','salinity':'盐度','lon':'经度','lat':'纬度','u':'东向分量','v':'北向分量'}
+        if unit=='degC':unit='°C'
+        if k=='x' and timeta:
+            tz=timeta['timezone'];first=next((i for i in timeta['labels'] if i),'')
+            if first.endswith('+00:00') and not c.get('time',{}).get('zone'):tz='UTC'
+            return '时间'+(f' ({tz})' if tz in ('UTC','Asia/Shanghai') or '/' in tz and tz!='未知 / 未换算' else '')
+        return (pretty.get(n,n)+(f' ({unit})' if unit else ''))
+    timeplot=None;calendar_axis=False;format_time=None;original_x=x.copy()
+    if timeta:
+        if not np.isfinite(x).all():raise Problem('X 坐标含无效时间，请用选区剔除无效坐标；未生成虚构时间')
+        format_time,calendar_axis=time_label_factory(x,timeta['labels'],timeta,c.get('time',{}))
+        if mode=='line':
+            # Existing time-series behavior: break long gaps only for monotonic time.
+            orient_axis(x)
+            bb,cad=gaps(x)
+            if bb.any():x,y=fine_axis(x,y,0,1,bb,cad,only_gaps=True)
+    def X(v):
+        if v is None:return None
+        return format_time(v) if timeta and not calendar_axis else float(v)
+    def Xs(a):return [X(i) if i is not None and np.isfinite(i) else None for i in a]
+    title=str(opts.get('title',''))[:140];xlabel=str(opts.get('xlabel','') or label('x'))[:100];ylabel=str(opts.get('ylabel','') or label('y'))[:100]
+    rev=bool(opts.get('reverse_y',mode in ('profile','heat','contour')));dark='#0b7883'
+    data=[];ann=[];style=None;lines=[];bands=[];labels=[];display={};render='none';levels=np.array([])
+    showgrid=bool(opts.get('grid',True))
+    linewidth=number(opts.get('contour_width'),'等值线宽',1,.25,5)
+    linecolor=opts.get('contour_color','#284655')
+    if not isinstance(linecolor,str) or not re.fullmatch(r'#[0-9a-fA-F]{6}',linecolor):raise Problem('等值线颜色必须为 #RRGGBB')
+    showlabels=bool(opts.get('contour_labels',True))
     if z is not None:
-        trace=dict(type='contour' if mode=='contour' else 'heatmap',x=js(x),y=js(y),z=js(z),colorscale=cm,connectgaps=False,colorbar=dict(title=dict(text=label('z'))),hoverongaps=False)
-        if mode=='contour':trace.update(contours={'coloring':'heatmap','showlabels':True})
-        data.append(trace)
+        render=opts.get('render_style','auto')
+        if render=='auto':render='contour' if mode=='contour' else 'cells'
+        if render not in ('cells','filled','contour','both','points'):raise Problem('未知填色方式')
+        raw=z
+        x,y,z,display=process_grid(x,y,z,opts,units('x'),units('y'),bool(timeta),raw_points=render=='points')
+        style=colorstyle(raw,opts,label('z'))
+        if render in ('filled','both') and style.boundaries is None:
+            style.boundaries,style.colors=style.bins()
+        # A requested contour-only or filled-with-lines mode always uses levels.
+        if render not in ('points','filled'):levels=contour_values(z,opts,required=render in ('contour','both'))
+        lines,bands,labels=geometry(x,y,z,levels,style,render in ('filled','both')) if render!='points' else ([],[],[])
+        processed=display['smoothing']!='none' or display['refined']
+        hover='%{x}<br>%{y}<br>%{z:.4g}'+(' · 显示值' if processed else ' · 观测值')+'<extra></extra>'
+        scale=style.plot_scale()
+        cb=dict(colorscale=scale,colorbar=style.bar(),zmin=style.lo,zmax=style.hi)
+        if render=='cells':
+            data.append(dict(type='heatmap',x=Xs(x),y=js(y),z=js(z),**cb,connectgaps=False,hoverongaps=False,hovertemplate=hover,zsmooth=False))
+        elif render=='points':
+            iy,ix=np.where(np.isfinite(z))
+            data.append(dict(type='scattergl',mode='markers',x=Xs(x[ix]),y=js(y[iy]),marker=dict(color=js(z[iy,ix]),colorscale=scale,cmin=style.lo,cmax=style.hi,colorbar=style.bar(),showscale=True,size=5),hovertemplate='%{x}<br>%{y}<br>%{marker.color:.4g}<extra>原始观测</extra>'))
+        else:
+            # Filled polygons are generated with the exact same missing-cell
+            # mask, levels, colors and coordinates used for the PNG.
+            for col,polys,offsets in bands:
+                xx=[];yy=[]
+                for p,off in zip(polys,offsets):
+                    for a,b in zip(off[:-1],off[1:]):
+                        ring=p[a:b];xx.extend(Xs(ring[:,0]));yy.extend(js(ring[:,1]));xx.append(None);yy.append(None)
+                data.append(dict(type='scatter',mode='lines',x=xx,y=yy,fill='toself',fillcolor=col,line=dict(color=col,width=.8,simplify=False),hoverinfo='skip',showlegend=False))
+            # Dummy marker exposes the real colorbar without adding observed values.
+            data.append(dict(type='scatter',mode='markers',x=[X(x[0]),X(x[-1])],y=[float(y[0]),float(y[-1])],marker=dict(color=[style.lo,style.hi],colorscale=scale,cmin=style.lo,cmax=style.hi,colorbar=style.bar(),showscale=True,size=1,opacity=0),hoverinfo='skip',showlegend=False))
+        for lev,paths in lines:
+            xx=[];yy=[]
+            for p in paths:xx.extend(Xs(p[:,0]));yy.extend(js(p[:,1]));xx.append(None);yy.append(None)
+            if xx:data.append(dict(type='scatter',mode='lines',x=xx,y=yy,line=dict(color=linecolor,width=linewidth,simplify=False),hoverinfo='skip',name=f'{lev:g}',showlegend=False))
+        if showlabels:
+            for a,b,lev in labels:ann.append(dict(x=X(a),y=b,text=f'{lev:g}',showarrow=False,font=dict(size=10,color=linecolor),bgcolor='rgba(255,255,255,.70)',borderpad=1))
+        display.update(render=render,color_min=style.lo,color_max=style.hi,color_unit=style.label,colors=style.colors,color_levels=style.boundaries.tolist() if style.boundaries is not None else [],contours=levels.tolist(),contour_count=sum(bool(p) for _,p in lines),shape=list(z.shape))
     elif mode=='vector':
-        scale=float(opts.get('vector_scale',1.0))
-        if not np.isfinite(scale) or scale<=0:raise Problem('矢量比例必须大于 0')
-        x=x.astype(float); y=y.astype(float);fx=[];fy=[]
+        scale=number(opts.get('vector_scale'),'矢量比例',1,1e-12);fx=[];fy=[]
         for a,b,p,q in zip(x,y,u,v):
             if not np.isfinite([a,b,p,q]).all():continue
             dx=p*scale;dy=q*scale
             fx.extend([a,a+dx,None,a+.75*dx-.13*dy,a+dx,a+.75*dx+.13*dy,None]);fy.extend([b,b+dy,None,b+.75*dy+.13*dx,b+dy,b+.75*dy-.13*dx,None])
         data.append(dict(type='scatter',mode='lines',x=fx,y=fy,line={'color':dark,'width':1.4},hoverinfo='skip'))
         vec=(u,v,scale)
-    else:data.append(dict(type='scatter',mode='markers' if mode in ('scatter','ts','map') else 'lines+markers' if mode=='track' else 'lines',x=js(x),y=js(y),connectgaps=False,line={'color':dark,'width':2},marker=marker))
-    axis=dict(showgrid=True,gridcolor='#e1e9eb',zeroline=False,automargin=True)
-    layout=dict(title={'text':title,'x':0.06},xaxis={**axis,'title':{'text':xlabel}},yaxis={**axis,'title':{'text':ylabel},'autorange':'reversed' if rev else True},showlegend=False,margin=dict(l=70,r=48,t=48,b=65),paper_bgcolor='white',plot_bgcolor='#fbfdfd',font={'color':'#213c47','family':'Arial, Microsoft YaHei, sans-serif'})
-    if calendar_axis:layout['xaxis'].update(type='linear',tickvals=timeplot[1][0].tolist(),ticktext=timeplot[1][1])
-    geo=mode in ('map','track','vector')
-    baseline=None
+    else:data.append(dict(type='scatter',mode='markers' if mode in ('scatter','ts','map') else 'lines+markers' if mode=='track' else 'lines',x=Xs(x),y=js(y),connectgaps=False,line={'color':dark,'width':2},marker={'size':6,'color':dark}))
+    axis=dict(showgrid=showgrid,gridcolor='#e4ebee',zeroline=False,automargin=True,ticks='outside',ticklen=4,tickcolor='#8599a6',showline=True,linecolor='#9aaeb9',linewidth=1,tickfont=dict(size=11,color='#526b7a'))
+    layout=dict(title={'text':title,'x':.06},xaxis={**axis,'title':{'text':xlabel}},yaxis={**axis,'title':{'text':ylabel},'autorange':'reversed' if rev else True},annotations=ann,showlegend=False,margin=dict(l=63,r=28,t=18,b=57),paper_bgcolor='white',plot_bgcolor='#fff',font={'color':'#355365','family':'Arial, Microsoft YaHei, sans-serif','size':12})
+    if timeta:
+        # Use original sample date labels on both renderers; CF non-Gregorian
+        # coordinates stay numeric (no imaginary Gregorian dates).
+        ii=np.unique(np.linspace(0,len(original_x)-1,min(len(original_x),6),dtype=int));ts=original_x[ii]
+        ticks=[format_time(s).replace('T',' ') for s in ts]
+        timeplot=(ts,ticks)
+        if calendar_axis:layout['xaxis'].update(type='linear',tickvals=ts.tolist(),ticktext=ticks)
+        else:layout['xaxis'].update(type='date',tickvals=Xs(ts),ticktext=[s[5:16].replace(' ','<br>') for s in ticks],hoverformat='%Y-%m-%d %H:%M:%S')
+    if z is not None and render in ('filled','both','contour'):
+        layout['xaxis'].update(range=[X(x[0]),X(x[-1])],autorange=False)
+        layout['yaxis'].update(range=[float(y[-1]),float(y[0])] if rev else [float(y[0]),float(y[-1])],autorange=False)
+    geo=mode in ('map','track','vector');baseline=None
     if geo:
         from .maps import coast
         bx,by,box=coast(x,y)
@@ -108,33 +210,64 @@ def model(vars,c):
             layout['yaxis'].update(scaleanchor='x',scaleratio=1/max(.05,float(np.cos(np.deg2rad((box[2]+box[3])/2)))))
             if bx:data.append(dict(type='scatter',mode='lines',x=bx,y=by,line={'color':'#717f78','width':1.1},hoverinfo='skip',name='海岸线'))
             baseline=(bx,by,box)
-    return dict(data=data,layout=layout), (x,y,z,vec,mode,title,xlabel,ylabel,rev,cm,baseline,timeplot)
-def png(args):
+    notice=[]
+    if display.get('smoothing','none')!='none':
+        name='高斯平滑' if display['smoothing']=='gaussian' else '滑动平均'
+        notice.append(f"{name} X {display['x_width']:g} {display['x_unit']} / Y {display['y_width']:g} {display['y_unit']}")
+    if display.get('refined'):
+        if display['refine_mode']=='step':
+            specs=[]
+            if display['step_x']:specs.append(f"X ≤ {display['step_x']:g} {display['x_unit']}")
+            if display['step_y']:specs.append(f"Y ≤ {display['step_y']:g} {display['y_unit']}")
+            notice.append("线性加密 "+' / '.join(specs))
+        elif display['factor']==display['factor_y']:notice.append(f"线性加密 ×{display['factor']}")
+        else:notice.append(f"线性加密 X ×{display['factor']} / Y ×{display['factor_y']}")
+    if render=='points':notice.append('原始有效观测点')
+    display['notice']=' · '.join(notice)
+    return dict(data=data,layout=layout,display=display),dict(x=x,y=y,z=z,vec=vec,mode=mode,title=title,xlabel=xlabel,ylabel=ylabel,rev=rev,baseline=baseline,timeplot=timeplot,style=style,render=render,lines=lines,bands=bands,labels=labels if showlabels else [],linewidth=linewidth,linecolor=linecolor,grid=showgrid,notice=display['notice'])
+
+def png(p):
     import matplotlib
     matplotlib.use('Agg')
     from matplotlib.figure import Figure
     from matplotlib.backends.backend_agg import FigureCanvasAgg
-    x,y,z,vec,mode,title,xl,yl,rev,cm,baseline,timeplot=args
-    from matplotlib import font_manager
-    with LOCK, matplotlib.rc_context({'axes.unicode_minus':False,'font.family':['sans-serif'],'font.sans-serif':['Microsoft YaHei','Noto Sans CJK SC','Noto Sans CJK JP','SimHei','DejaVu Sans']}):
+    from matplotlib.cm import ScalarMappable
+    from matplotlib.path import Path
+    from matplotlib.patches import PathPatch
+    x,y,z=p['x'],p['y'],p['z'];mode=p['mode'];vec=p['vec'];style=p['style'];render=p['render']
+    with LOCK,matplotlib.rc_context({'axes.unicode_minus':False,'font.family':['sans-serif'],'font.sans-serif':['Microsoft YaHei','Noto Sans CJK SC','Noto Sans CJK JP','SimHei','DejaVu Sans']}):
         fig=Figure(figsize=(10,5.6),dpi=180,layout='constrained');FigureCanvasAgg(fig);ax=fig.subplots()
-        if timeplot:
-            x,ticks=timeplot;ax.set_xticks(ticks[0],[s.replace(' ','\n',1) for s in ticks[1]])
-        elif x.dtype.kind in 'OUS':
-            labels=list(x); x=np.arange(len(x)); ix=np.unique(np.linspace(0,max(0,len(x)-1),min(7,len(x)),dtype=int));ax.set_xticks(ix,[str(labels[i]).replace('T','\n') for i in ix])
+        if p['timeplot']:
+            ticks=p['timeplot'];ax.set_xticks(ticks[0],[s[5:16].replace(' ','\n',1) for s in ticks[1]])
         if z is not None:
-            if min(z.shape)<2:raise Problem('二维图至少需要两个 X 和 Y 位置')
-            a=ax.contourf(x,y,z,levels=24,cmap=CMAPS[cm],corner_mask=False) if mode=='contour' else ax.pcolormesh(x,y,z,shading='auto',cmap=CMAPS[cm]);fig.colorbar(a,ax=ax)
+            cmap,norm=style.mpl()
+            if render=='cells':ax.pcolormesh(x,y,z,shading='auto',cmap=cmap,norm=norm)
+            elif render=='points':
+                iy,ix=np.where(np.isfinite(z));ax.scatter(x[ix],y[iy],c=z[iy,ix],cmap=cmap,norm=norm,s=6)
+            else:
+                for col,polys,offsets in p['bands']:
+                    for poly,off in zip(polys,offsets):
+                        codes=np.full(len(poly),Path.LINETO,dtype=np.uint8);codes[off[:-1]]=Path.MOVETO;codes[off[1:]-1]=Path.CLOSEPOLY
+                        ax.add_patch(PathPatch(Path(poly,codes),facecolor=col,edgecolor='none',antialiased=False))
+                ax.set_xlim(float(x[0]),float(x[-1]));ax.set_ylim(float(y[0]),float(y[-1]))
+            for lev,paths in p['lines']:
+                for pp in paths:ax.plot(pp[:,0],pp[:,1],color=p['linecolor'],linewidth=p['linewidth']*.75)
+            for a,b,lev in p['labels']:ax.text(a,b,f'{lev:g}',fontsize=7,color=p['linecolor'],ha='center',va='center',bbox=dict(facecolor='white',alpha=.7,edgecolor='none',pad=.6))
+            sm=ScalarMappable(norm=norm,cmap=cmap);sm.set_array([])
+            bar=fig.colorbar(sm,ax=ax,spacing='proportional')
+            bar.set_label(style.label)
+            if style.boundaries is not None:bar.set_ticks(style.bar()['tickvals'])
         elif vec:
             u,v,scale=vec;ax.quiver(x,y,u,v,angles='xy',scale_units='xy',scale=1/scale,color='#0b7883')
         elif mode in ('ts','scatter','map'):ax.scatter(x,y,s=10,color='#0b7883')
         else:ax.plot(x,y,lw=1.5,color='#0b7883',marker='.' if mode=='track' else None)
-        if baseline:
-            bx,by,box=baseline
+        if p['baseline']:
+            bx,by,box=p['baseline']
             if bx:ax.plot(bx,by,color='#717f78',lw=.7)
             ax.set_xlim(*box[:2]);ax.set_ylim(*box[2:]);ax.set_aspect(1/max(.05,float(np.cos(np.deg2rad((box[2]+box[3])/2)))))
-        ax.set(title=title,xlabel=xl,ylabel=yl)
-        if rev:ax.invert_yaxis()
+        ax.set(title=p['title'],xlabel=p['xlabel'],ylabel=p['ylabel'])
+        if p['rev']:ax.invert_yaxis()
         ax.spines[['right','top']].set_visible(False)
-        if z is None:ax.grid(alpha=.17)
+        if p['grid']:ax.set_axisbelow(True);ax.grid(alpha=.18)
+        if p['notice']:ax.text(.0,-.14,p['notice']+'（仅绘图显示）',transform=ax.transAxes,fontsize=7,color='#647784',ha='left')
         buf=io.BytesIO();fig.savefig(buf,format='png');return buf.getvalue()
