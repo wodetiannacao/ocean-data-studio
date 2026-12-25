@@ -60,7 +60,7 @@ def run():
     p.screenshot(path=str(out/'v05-数据质检.png'))
     with p.expect_download() as dl:d.get_by_role('button',name='报告 JSON').click()
     dl.value.save_as(str(out/'v05-quality.json'))
-    qr=json.loads((out/'v05-quality.json').read_text());assert qr['summary']['missing']==20 and qr['nominal']['absent_slots']==0 and qr['summary']['duplicate_records']==0
+    qr=json.loads((out/'v05-quality.json').read_text(encoding='utf-8'));assert qr['summary']['missing']==20 and qr['nominal']['absent_slots']==0 and qr['summary']['duplicate_records']==0
     d.get_by_role('button',name='×').click()
     p.get_by_title('海洋计算',exact=True).click();d=p.get_by_role('dialog',name='海洋计算');d.wait_for()
     d.get_by_label('海洋计算方法').select_option('anomaly');d.get_by_label('基准起点').fill('2025-04-01 00:00:00');d.get_by_label('基准终点').fill('2025-04-01 05:00:00')

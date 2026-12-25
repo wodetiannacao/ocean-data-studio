@@ -55,6 +55,6 @@ class V05Api(unittest.TestCase):
    bridge=SaveBridge(app.state.desktop_saves,SimpleNamespace(SAVE_DIALOG=10));dest=self.root/'composite.png';bridge._window=SimpleNamespace(create_file_dialog=lambda *a,**k:[str(dest)])
    r=c.post('/api/composite/png',json=q);r.raise_for_status();self.assertEqual(bridge.save_result(r.json()['ticket'])['status'],'saved')
    with Image.open(dest) as pic:self.assertEqual(pic.size,(2400,1800))
-   dest=self.root/'quality.json';r=c.post(f'/api/file/{fid}/quality/json',json={'var':'temperature','save_mode':'desktop'});r.raise_for_status();self.assertEqual(bridge.save_result(r.json()['ticket'])['status'],'saved');self.assertEqual(json.loads(dest.read_text())['summary']['missing'],20)
+   dest=self.root/'quality.json';r=c.post(f'/api/file/{fid}/quality/json',json={'var':'temperature','save_mode':'desktop'});r.raise_for_status();self.assertEqual(bridge.save_result(r.json()['ticket'])['status'],'saved');self.assertEqual(json.loads(dest.read_text(encoding='utf-8'))['summary']['missing'],20)
 
 if __name__=='__main__':unittest.main()
