@@ -223,8 +223,25 @@ def parse_rows(path,cfg,preview):
             if preview and i>MAX_HEADER+30:break
     if names is None or not data:raise Problem('指定范围没有数据行，请修改表头或起始行')
     df=pd.DataFrame(data,columns=names)
-    for k in names:
+    for j,k in enumerate(names):
         c=df[k].map(lambda v: None if isinstance(v,str) and v in NA else v)
+        # Prevent binary64 rounding of large integer identifiers when a numeric
+        # column also contains missing values. Read exact pre-inference cells.
+        integer_cells=[];integers=True
+        for row in data:
+            v=row[j]
+            if v is None or isinstance(v,str) and v in NA:integer_cells.append(None)
+            elif isinstance(v,(int,np.integer)) and not isinstance(v,(bool,np.bool_)):integer_cells.append(int(v))
+            elif isinstance(v,str) and re.fullmatch(r'[+-]?\d{1,90}',v.strip()):integer_cells.append(int(v))
+            else:integers=False;break
+        if integers:
+            actual=[v for v in integer_cells if v is not None]
+            if actual and max(abs(min(actual)),abs(max(actual)))>2**53:
+                lo,hi=min(actual),max(actual)
+                if -(2**63)<=lo and hi<2**63:df[k]=pd.array(integer_cells,dtype='Int64')
+                elif 0<=lo and hi<2**64:df[k]=pd.array(integer_cells,dtype='UInt64')
+                else:df[k]=pd.Series([str(v) if v is not None else None for v in integer_cells],dtype=object)
+                continue
         # Numeric columns remain numerical; mixed text never guessed as time.
         nn=pd.to_numeric(c,errors='coerce') if not pd.api.types.is_datetime64_any_dtype(c) and not any(isinstance(v,(datetime,date,time)) for v in c.head(12)) else None
         if nn is not None and (nn.notna()|c.isna()).all():df[k]=nn

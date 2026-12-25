@@ -226,7 +226,19 @@ def model(vars,c):
     display['notice']=' · '.join(notice)
     return dict(data=data,layout=layout,display=display),dict(x=x,y=y,z=z,vec=vec,mode=mode,title=title,xlabel=xlabel,ylabel=ylabel,rev=rev,baseline=baseline,timeplot=timeplot,style=style,render=render,lines=lines,bands=bands,labels=labels if showlabels else [],linewidth=linewidth,linecolor=linecolor,grid=showgrid,notice=display['notice'])
 
-def png(p):
+def png_dimensions(settings=None):
+    cfg=settings or {}
+    if not isinstance(cfg,dict):raise Problem('PNG导出参数无效')
+    try:
+        dpi=float(cfg.get('dpi',600));width=float(cfg.get('width',10));height=float(cfg.get('height',5.6))
+    except (ValueError,TypeError):raise Problem('DPI与图幅必须为数字')
+    if not np.isfinite([dpi,width,height]).all() or dpi!=int(dpi) or not 72<=dpi<=1200 or not 2<=width<=30 or not 2<=height<=30:
+        raise Problem('DPI范围72–1200（整数），图幅范围2–30英寸')
+    dpi=int(dpi);px=round(width*dpi);py=round(height*dpi)
+    if px*py>36_000_000 or max(px,py)>16000:raise Problem('PNG实际像素超过3600万或单边16000像素，请减小图幅或DPI')
+    return dpi,px,py
+
+def png(p,settings=None):
     import matplotlib
     matplotlib.use('Agg')
     from matplotlib.figure import Figure
@@ -236,7 +248,8 @@ def png(p):
     from matplotlib.patches import PathPatch
     x,y,z=p['x'],p['y'],p['z'];mode=p['mode'];vec=p['vec'];style=p['style'];render=p['render']
     with LOCK,matplotlib.rc_context({'axes.unicode_minus':False,'font.family':['sans-serif'],'font.sans-serif':['Microsoft YaHei','Noto Sans CJK SC','Noto Sans CJK JP','SimHei','DejaVu Sans']}):
-        fig=Figure(figsize=(10,5.6),dpi=180,layout='constrained');FigureCanvasAgg(fig);ax=fig.subplots()
+        dpi,px,py=png_dimensions(settings)
+        fig=Figure(figsize=(px/dpi+1e-12,py/dpi+1e-12),dpi=dpi,layout='constrained');FigureCanvasAgg(fig);ax=fig.subplots()
         if p['timeplot']:
             ticks=p['timeplot'];ax.set_xticks(ticks[0],[s[5:16].replace(' ','\n',1) for s in ticks[1]])
         if z is not None:
@@ -270,4 +283,4 @@ def png(p):
         ax.spines[['right','top']].set_visible(False)
         if p['grid']:ax.set_axisbelow(True);ax.grid(alpha=.18)
         if p['notice']:ax.text(.0,-.14,p['notice']+'（仅绘图显示）',transform=ax.transAxes,fontsize=7,color='#647784',ha='left')
-        buf=io.BytesIO();fig.savefig(buf,format='png');return buf.getvalue()
+        buf=io.BytesIO();fig.savefig(buf,format='png',dpi=dpi);return buf.getvalue()

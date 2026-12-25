@@ -27,6 +27,46 @@ def run():
                 fig_dims=p.locator('#plot').bounding_box();assert fig_dims['width']>850 and fig_dims['height']>450,fig_dims
                 with p.expect_download() as download:p.get_by_role('button',name='导出 PNG',exact=True).click()
                 download.value.save_as(str(out/'v3-original-section.png'))
+                from PIL import Image
+                with Image.open(out/'v3-original-section.png') as png:
+                    assert png.size==(6000,3360) and abs(png.info['dpi'][0]-600)<.1
+                p.get_by_role('button',name='导出',exact=True).click()
+                assert p.get_by_label('PNG DPI').input_value()=='600'
+                p.screenshot(path=str(out/'v04-PNG导出.png'))
+                p.get_by_label('PNG DPI').fill('300')
+                p.get_by_label('图幅宽度').fill('4')
+                p.get_by_label('图幅高度').fill('3')
+                with p.expect_download() as d:p.get_by_role('button',name='高分辨率 PNG').click()
+                d.value.save_as(str(out/'v04-custom.png'))
+                with Image.open(out/'v04-custom.png') as png:
+                    assert png.size==(1200,900) and abs(png.info['dpi'][0]-300)<.1
+                p.get_by_label('PNG DPI').fill('600')
+                p.get_by_label('图幅宽度').fill('10')
+                p.get_by_label('图幅高度').fill('5.6')
+                p.get_by_title('格式转换').click()
+                dialog=p.get_by_role('dialog',name='数据格式转换');dialog.wait_for()
+                dialog.get_by_role('button',name='清空',exact=True).click()
+                for n in ('time','depth','temperature'):dialog.locator('input[type=checkbox][value='+n+']').check()
+                dialog.get_by_label('目标格式').select_option('xlsx')
+                dialog.get_by_role('button',name='预览转换').click()
+                dialog.locator('.import-summary strong').first.wait_for()
+                p.wait_for_function("document.querySelector('.conversion-dialog .import-summary>div:last-child strong')?.textContent==='XLSX'")
+                p.screenshot(path=str(out/'v04-格式转换预览.png'))
+                with p.expect_download() as d:dialog.get_by_role('button',name='转换并保存').click()
+                converted=out/'v04-browser-converted.xlsx';d.value.save_as(str(converted));dialog.wait_for(state='hidden')
+                from ocean.data import opened
+                with opened(converted) as (vv,_):
+                    assert set(vv)=={'time','depth','temperature'} and vv['temperature'].shape==(26,96) and 'since' in vv['time'].attrs['units']
+                p.locator('input[type=file]').set_input_files(str(converted))
+                p.wait_for_function("document.querySelector('.breadcrumb strong')?.textContent.includes('v04-browser-converted.xlsx')")
+                assert not p.get_by_role('dialog',name='表格导入预览').is_visible()
+                p.get_by_role('button',name='统计',exact=True).last.click()
+                p.wait_for_function("document.querySelector('.statstrip strong')?.textContent.replaceAll(',','')==='2476'")
+                p.locator('.samplegroup button.sample').filter(has_text='潜标时间–深度').click()
+                p.get_by_role('button',name='绘图',exact=True).last.click()
+                p.locator('#plot .heatmaplayer image').first.wait_for()
+                p.get_by_role('button',name='参数',exact=True).click()
+
                 # Real UI test of enhanced drawing options. Original statistical sample
                 # count remains exactly the same after smoothing and refinement.
                 p.get_by_label('填色方式',exact=True).select_option('both')
@@ -175,8 +215,10 @@ def run():
                 assert mob.evaluate('document.documentElement.scrollWidth<=window.innerWidth+1')
                 mobile_wizard.get_by_role('button',name='取消',exact=True).click();mobile_wizard.wait_for(state='hidden')
 
+                mob.get_by_title('格式转换').click()
+                cd=mob.get_by_role('dialog',name='数据格式转换');cd.wait_for();assert mob.evaluate('document.documentElement.scrollWidth<=window.innerWidth+1');cd.get_by_role('button',name='取消',exact=True).click();cd.wait_for(state='hidden')
                 assert not errors,errors;assert not external,external
-                print('PASS: real Chromium desktop and 390px mobile: login, section + isolines, configurable field render, independent smoothing, X/Y maximum physical intervals and refinement, applied settings PNG, unchanged original stats, left panel toggle, slice controls, actual stats, variable preview, time conversion, audited missing/filter, Excel, logout. Enclosed missing-hole white pixel checked; real GB18030 TXT and XLSX import wizard, headers, time components and serial dates checked. No external requests. Canvas:',fig_dims,'Metrics:',metrics)
+                print('PASS: real Chromium 600 DPI and configurable actual PNG pixels, Excel conversion/reimport preserving dimensions and statistics, desktop and 390px mobile: login, section + isolines, configurable field render, independent smoothing, X/Y maximum physical intervals and refinement, applied settings PNG, unchanged original stats, left panel toggle, slice controls, actual stats, variable preview, time conversion, audited missing/filter, Excel, logout. Enclosed missing-hole white pixel checked; real GB18030 TXT and XLSX import wizard, headers, time components and serial dates checked. No external requests. Canvas:',fig_dims,'Metrics:',metrics)
                 b.close()
         finally:sv.should_exit=True;thread.join(9)
 if __name__=='__main__':run()

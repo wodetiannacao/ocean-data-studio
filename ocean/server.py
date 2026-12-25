@@ -1,11 +1,13 @@
 """Single-worker authenticated API. Stream uploads into private disk storage."""
 from __future__ import annotations
+import zipfile
 import asyncio,hmac,io,json,os,re,shutil,tempfile,time
 from contextlib import asynccontextmanager,contextmanager,ExitStack
 from pathlib import Path
 from urllib.parse import urlsplit,unquote
 from fastapi import FastAPI,Request,Response,HTTPException
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse,FileResponse
+from starlette.background import BackgroundTask
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.concurrency import run_in_threadpool
@@ -17,6 +19,8 @@ from .figures import model,png,js
 from .selection import resolve_bounds
 from .storage import Store,StoragePolicy
 from .auth import WebAuth,AUTH_TTL,COOKIE
+from .exchange import read_metadata,plan as conversion_plan,convert_file
+from .downloads import DesktopSaves
 from .tableio import is_table,preview_table
 HERE=Path(__file__).resolve().parent
 ALLOWED={'.nc','.nc4','.cdf','.mat','.csv','.txt','.tsv','.xls','.xlsx'}
@@ -29,6 +33,7 @@ def create_app(password=None,root=None,*,desktop=False,policy=None,clock=time.ti
     folder=Path(root or os.getenv('OCEAN_STORE',tempfile.gettempdir()))/'ocean-sessions'
     policy=policy or StoragePolicy.from_env(desktop)
     store=Store(folder,policy,clock,disk_usage)
+    saves=DesktopSaves() if policy.desktop else None
     tries={};limits=asyncio.Semaphore(3);auth=None
     minimum=12 if policy.desktop else 9
     secure=os.getenv('OCEAN_HTTPS','0')=='1'
@@ -39,6 +44,7 @@ def create_app(password=None,root=None,*,desktop=False,policy=None,clock=time.ti
         with store.lock:
             store.clean()
             if auth:auth.clean()
+            if saves:saves.clean()
     @asynccontextmanager
     async def life(_):
         nonlocal auth
@@ -56,6 +62,7 @@ def create_app(password=None,root=None,*,desktop=False,policy=None,clock=time.ti
             store.shutdown_desktop()
     app=FastAPI(title='Ocean Data Studio',docs_url=None,redoc_url=None,openapi_url=None,lifespan=life)
     app.state.storage=store
+    app.state.desktop_saves=saves
     app.add_middleware(TrustedHostMiddleware,allowed_hosts=os.getenv('OCEAN_HOSTS','localhost,127.0.0.1,testserver').split(','))
     @app.middleware('http')
     async def protect(req,call):
@@ -169,6 +176,10 @@ def create_app(password=None,root=None,*,desktop=False,policy=None,clock=time.ti
     def inspect_uploaded(p,options=None):
         opts=options or {}
         if not is_table(p):return inspect(p)
+        try:exchange=read_metadata(p)
+        except Problem:raise
+        except (ValueError,TypeError,OSError,zipfile.BadZipFile):exchange=None
+        if exchange is not None:return inspect(p)
         tab=table_info(p,opts)
         try:
             if tab['error']:raise Problem(tab['error'])
@@ -256,14 +267,14 @@ def create_app(password=None,root=None,*,desktop=False,policy=None,clock=time.ti
     async def import_preview(fid:str,r:Request):
         with lease(r) as s:
             p=resolve(s.folder,fid)
-            if not is_table(p):raise Problem('此功能适用于 TXT、CSV、TSV、Excel')
+            if not is_table(p) or read_metadata(p) is not None:raise Problem('此功能适用于普通 TXT、CSV、TSV、Excel 表格')
             opts=await obj(r)
             async with limits:return await run_in_threadpool(table_info,p,opts)
     @app.post('/api/file/{fid}/import-settings')
     async def import_settings(fid:str,r:Request):
         with lease(r) as s:
             p=resolve(s.folder,fid)
-            if not is_table(p):raise Problem('此功能适用于表格文件')
+            if not is_table(p) or read_metadata(p) is not None:raise Problem('此功能适用于普通表格文件')
             opts=await obj(r)
             def run():
                 info=inspect_uploaded(p,opts)
@@ -274,6 +285,45 @@ def create_app(password=None,root=None,*,desktop=False,policy=None,clock=time.ti
                     atomic_write(p.with_suffix('.json'),json.dumps(info['table_import']['settings'],ensure_ascii=False))
                 return info
             async with limits:return await run_in_threadpool(run)
+    def result_path(s,suffix):return s.folder/('.result-'+os.urandom(12).hex()+'.'+suffix)
+    def result_name(s,fid,suffix,tag):
+        original=(s.folder/(fid+'.name')).read_text(encoding='utf8')
+        return Path(original).stem+'-'+tag+'.'+suffix
+    def deliver(path,name,q):
+        try:
+            if q.get('save_mode')=='desktop':
+                if not saves:raise Problem('网页端请使用浏览器下载')
+                return saves.stage(path,name)
+            return FileResponse(path,filename=name,background=BackgroundTask(path.unlink,missing_ok=True))
+        except BaseException:path.unlink(missing_ok=True);raise
+    @app.post('/api/file/{fid}/convert-preview')
+    async def convert_preview(fid:str,r:Request):
+        with lease(r) as s:
+            p=resolve(s.folder,fid);q=await obj(r)
+            def run():
+                with opened(p,q.get('sheet'),read_settings(p)) as (vs,_):return conversion_plan(p,vs,q)
+            try:
+                async with limits:return await run_in_threadpool(run)
+            except (ValueError,TypeError,OSError,KeyError) as e:raise Problem('无法生成转换预览：'+str(e)[:180])
+    @app.post('/api/file/{fid}/convert-export')
+    async def convert_export(fid:str,r:Request):
+        with lease(r) as s:
+            p=resolve(s.folder,fid);q=await obj(r)
+            def run():
+                target=q.get('target')
+                if target not in ('nc','mat','csv','txt','xlsx'):raise Problem('目标格式不支持')
+                path=result_path(s,target)
+                try:
+                    with opened(p,q.get('sheet'),read_settings(p)) as (vs,_):
+                        pp=conversion_plan(p,vs,q)
+                        if not pp['ready']:raise Problem('；'.join(pp['errors']) or '请先确认预览中的结构保留提示')
+                        with store.lock:store._disk(min(128*1024**2,max(4*1024**2,pp['estimated_bytes']*3)))
+                        convert_file(p,vs,q,path)
+                    return deliver(path,result_name(s,fid,target,'converted'),q)
+                except BaseException:path.unlink(missing_ok=True);raise
+            try:
+                async with limits:return await run_in_threadpool(run)
+            except (ValueError,TypeError,OSError,KeyError,OverflowError) as e:raise Problem('格式转换失败：'+str(e)[:180])
     @app.post('/api/file/{fid}/{op}')
     async def action(fid:str,op:str,r:Request):
         with lease(r) as s:
@@ -284,7 +334,17 @@ def create_app(password=None,root=None,*,desktop=False,policy=None,clock=time.ti
                         q['ranges']=resolve_bounds(vs,q)
                         if op in ['plot','png']:
                             spec,par=model(vs,q)
-                            return spec if op=='plot' else Response(png(par),media_type='image/png')
+                            if op=='plot':return spec
+                            image=png(par,q.get('export'))
+                            if q.get('save_mode')=='desktop':
+                                if not saves:raise Problem('网页端请使用浏览器下载')
+                                path=result_path(s,'png')
+                                try:
+                                    with store.lock:store._disk(len(image))
+                                    with open(path,'xb') as fp:fp.write(image)
+                                    return deliver(path,result_name(s,fid,'png',q.get('mode','plot')),q)
+                                except BaseException:path.unlink(missing_ok=True);raise
+                            return Response(image,media_type='image/png')
                         n=q.get('var');v=vs.get(n)
                         if not v:raise Problem('请选择目标变量')
                         ranges=q.get('ranges',{});a=v.take(ranges)

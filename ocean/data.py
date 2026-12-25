@@ -32,7 +32,7 @@ class Var:
     def __init__(self,name,dims,shape,dtype,attrs,reader):
         self.name,self.dims,self.shape,self.dtype,self.attrs,self.reader=name,list(dims),tuple(shape),str(dtype),attrs,reader
     def meta(self):return dict(name=self.name,dims=self.dims,shape=self.shape,dtype=self.dtype,attrs=self.attrs,role=role(self.name,self.attrs))
-    def take(self,ranges=None):
+    def take_preserved(self,ranges=None):
         ranges=ranges or {}; ix=[]
         for d,n in zip(self.dims,self.shape):
             v=ranges.get(d, [0,n,1])
@@ -41,8 +41,16 @@ class Var:
             if not(0<=a<=b<=n and s>0):raise Problem(f'{d} 的索引超界或步长无效')
             ix.append(slice(a,b,s))
         if math.prod(len(range(x.start,x.stop,x.step)) for x in ix)>MAX_CELLS:raise Problem('选区超过 100 万值，请缩小范围或增加步长')
-        val=self.reader(tuple(ix))
-        if np.ma.isMaskedArray(val):val=val.astype(float).filled(np.nan) if val.dtype.kind in 'iuf' else val.filled('')
+        return self.reader(tuple(ix))
+    def take(self,ranges=None):
+        val=self.take_preserved(ranges)
+        if np.ma.isMaskedArray(val):
+            if not np.any(np.ma.getmaskarray(val)):return np.asarray(val.data)
+            if val.dtype.kind in 'biuf':val=val.astype(float).filled(np.nan)
+            elif val.dtype.kind in 'Mm':
+                a=np.array(val.data,copy=True);a[np.ma.getmaskarray(val)]=np.asarray('NaT',dtype=a.dtype);val=a
+            else:
+                a=np.array(val.data,dtype=object,copy=True);a[np.ma.getmaskarray(val)]=None;val=a
         return np.asarray(val)
 
 def add_array(out,name,a,attrs=None,dims=None):
@@ -62,7 +70,12 @@ def _table(path,out,sheet,settings=None):
     if sheet:opts['sheet']=sheet
     df,cfg,sheets=read_table(path,opts)
     for n in df:
-        a=df[n].to_numpy()
+        col=df[n]
+        if str(col.dtype) in ('Int64','UInt64'):
+            dtype=np.dtype('i8' if str(col.dtype)=='Int64' else 'u8')
+            a=np.ma.array(col.to_numpy(dtype=dtype,na_value=0),mask=col.isna().to_numpy())
+            out[str(n)]=Var(str(n),['record'],a.shape,dtype,{},lambda ix,a=a:a[ix]);continue
+        a=col.to_numpy()
         if a.dtype.kind=='O':a=df[n].map(lambda x: None if pd.isna(x) else str(x)).to_numpy()
         add_array(out,str(n),a,dims=['record'])
     if cfg['time_mode']!='none':
@@ -127,7 +140,10 @@ def opened(path,sheet=None,settings=None):
     path=Path(path); ext=path.suffix.lower();out={};sheets=[]
     with contextlib.ExitStack() as stack:
         if ext in ['.nc','.nc4','.cdf','.mat']:stack.enter_context(NATIVE_READ_LOCK)
-        if ext in ['.nc','.nc4','.cdf']:
+        from .exchange import read_metadata,read_exchange
+        exchange=read_metadata(path)
+        if exchange is not None:read_exchange(path,out,exchange)
+        elif ext in ['.nc','.nc4','.cdf']:
             import netCDF4
             f=stack.enter_context(netCDF4.Dataset(path))
             def walk(g,p=''):

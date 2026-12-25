@@ -24,14 +24,17 @@ def launch():
     pwd=secrets.token_urlsafe(24)
     with tempfile.TemporaryDirectory(prefix='OceanStudio-') as wd,socket.socket() as sock:
         sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
-        srv=uvicorn.Server(uvicorn.Config(create_app(pwd,wd,desktop=True),log_config=None,access_log=False));t=threading.Thread(target=srv.run,kwargs={'sockets':[sock]},daemon=True);t.start()
+        app=create_app(pwd,wd,desktop=True)
+        from ocean.downloads import SaveBridge
+        bridge=SaveBridge(app.state.desktop_saves,webview)
+        srv=uvicorn.Server(uvicorn.Config(app,log_config=None,access_log=False));t=threading.Thread(target=srv.run,kwargs={'sockets':[sock]},daemon=True);t.start()
         for _ in range(250):
             if srv.started:break
             if not t.is_alive():break
             time.sleep(.04)
         if not srv.started:raise RuntimeError('本机回环服务未启动，请检查安全软件设置。')
         try:
-            webview.create_window('海洋数据工坊 · Ocean Data Studio',f'http://127.0.0.1:{port}/#access={pwd}',width=1240,height=820,min_size=(720,520))
+            bridge._window=webview.create_window('海洋数据工坊 · Ocean Data Studio',f'http://127.0.0.1:{port}/#access={pwd}',width=1240,height=820,min_size=(720,520),js_api=bridge)
             webview.start(gui='edgechromium',private_mode=True)
         finally:srv.should_exit=True;t.join(8)
 def selftest(out):
@@ -44,7 +47,8 @@ def selftest(out):
             if not (HERE/asset).is_file():raise RuntimeError('Missing packaged '+asset)
         with tempfile.TemporaryDirectory() as wd,socket.socket() as sock:
             sock.bind(('127.0.0.1',0));port=sock.getsockname()[1];pwd=secrets.token_urlsafe(24)
-            server=uvicorn.Server(uvicorn.Config(create_app(pwd,wd,desktop=True),access_log=False,log_config=None))
+            app=create_app(pwd,wd,desktop=True)
+            server=uvicorn.Server(uvicorn.Config(app,access_log=False,log_config=None))
             thr=threading.Thread(target=server.run,kwargs={'sockets':[sock]},daemon=True);thr.start()
             try:
                 for _ in range(300):
@@ -61,6 +65,19 @@ def selftest(out):
                 assert meta['contours']==[14,18,22,26] and meta['color_min']==12 and meta['color_max']==28
                 assert meta['step_x']==.5 and meta['step_y']==3 and meta['x_unit']=='h' and meta['y_unit']=='m'
                 pic=request(f'api/file/{fid}/png',cfg);assert pic[:8]==bytes.fromhex('89504e470d0a1a0a')
+                import struct
+                assert struct.unpack('>II',pic[16:24])==(6000,3360)
+                from types import SimpleNamespace
+                from ocean.downloads import SaveBridge
+                from ocean.data import opened
+                stage=json.loads(request(f'api/file/{fid}/png',{**cfg,'save_mode':'desktop','export':{'dpi':600,'width':4,'height':3}}));dest=Path(wd)/'synthetic-saved.png'
+                bridge=SaveBridge(app.state.desktop_saves,SimpleNamespace(SAVE_DIALOG=10));bridge._window=SimpleNamespace(create_file_dialog=lambda *a,**k:[str(dest)])
+                assert bridge.save_result(stage['ticket'])['status']=='saved' and struct.unpack('>II',dest.read_bytes()[16:24])==(2400,1800)
+                conv={'target':'mat','variables':['time','temperature'],'save_mode':'desktop'}
+                preview=json.loads(request(f'api/file/{fid}/convert-preview',conv));assert preview['ready']
+                stage=json.loads(request(f'api/file/{fid}/convert-export',conv));dest=Path(wd)/'synthetic-converted.mat'
+                assert bridge.save_result(stage['ticket'])['status']=='saved'
+                with opened(dest) as (vs,_):assert vs['temperature'].shape==(26,96) and 'since' in vs['time'].attrs['units']
                 stats=json.loads(request(f'api/file/{fid}/stats',{'var':'temperature'}));assert stats['valid']==2476 and stats['missing']==20
                 sid=json.loads(request('api/sample/sheet',{}))['id']
                 setup={'sheet':'外海','header_line':1,'data_start':2,'time_mode':'column','time_column':'time','time_format':'auto'}
@@ -69,7 +86,7 @@ def selftest(out):
                 request('api/logout',{})
             finally:server.should_exit=True;thr.join(8)
         from ocean import __version__
-        out.write_text('PASS: v'+__version__+' runtime, storage, frontend, NC, enhanced contour/color/smoothing/independent physical refinement, PNG, unmodified raw statistics and Excel import preview/derived-time settings',encoding='utf8')
+        out.write_text('PASS: v'+__version__+' runtime, storage, frontend, NC, enhanced contour/color/smoothing/independent physical refinement, 600 DPI PNG, native save callbacks (synthetic destination), conversion roundtrip, unmodified raw statistics and Excel import preview/derived-time settings',encoding='utf8')
     except Exception:
         out.write_text(traceback.format_exc(),encoding='utf8');raise
 if __name__=='__main__':

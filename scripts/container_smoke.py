@@ -23,6 +23,17 @@ data=json.loads(request(f'/api/file/{fid}/plot',cfg))
 assert data['display']['shape']==[101,191] and data['display']['raw_missing']==20
 pic=request(f'/api/file/{fid}/png',cfg)
 assert pic[:8]==bytes.fromhex('89504e470d0a1a0a')
+import struct
+assert struct.unpack('>II',pic[16:24])==(6000,3360)
+q={'target':'csv','variables':['time','temperature']}
+assert json.loads(request(f'/api/file/{fid}/convert-preview',q))['ready']
+converted=request(f'/api/file/{fid}/convert-export',q)
+assert b'OceanDataStudioExchange/1' in converted[:100]
+req=urllib.request.Request(base+'/api/upload',data=converted,headers={'X-Ocean-Request':'1','X-Filename':'converted.csv'},method='POST')
+with opener.open(req,timeout=30) as r:reopen=json.loads(r.read())
+assert not reopen.get('import_required') and any(v['name']=='temperature' and v['shape']==[26,96] for v in reopen['variables'])
+assert json.loads(request('/api/file/'+reopen['id']+'/stats',{'var':'temperature'}))['valid']==2476
+print('PASS: actual 600 DPI PNG 6000x3360 and structured CSV conversion/reimport with preserved dimensions and raw statistics')
 stats=json.loads(request(f'/api/file/{fid}/stats',{'var':'temperature'}))
 assert stats['valid']==2476 and stats['missing']==20
 if os.getenv('OCEAN_TEST_LARGE')=='1':
