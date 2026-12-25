@@ -3,7 +3,7 @@ from __future__ import annotations
 import io,threading,re
 from datetime import datetime,timedelta,timezone
 import numpy as np
-from .data import Problem,numeric
+from .data import Problem,numeric,role,dimension_identity
 from .timeaxis import convert
 from .display import process_grid,orient_axis,gaps,fine_axis,number,GRID_LIMIT,recommend_axis,axis_scale,expanded_len,subdivision_counts
 from .colors import colorstyle,contour_values
@@ -76,11 +76,96 @@ def geometry(x,y,z,levels,style,filled):
     if cost>350000:raise Problem('等值线几何超过显示上限；请缩小选区')
     return lines,bands,labels
 
+def _dimension_range(v,dim,ranges):
+    n=v.shape[v.dims.index(dim)];r=ranges.get(dim,[0,n,1])
+    try:
+        if not isinstance(r,list) or len(r) not in (2,3):raise ValueError()
+        a,b,s=map(int,r if len(r)==3 else [*r,1])
+    except (TypeError,ValueError,OverflowError):raise Problem('维度范围需要起点、终点及步长')
+    if not 0<=a<=b<=n or s<1:raise Problem(f'{dim} 的索引超界或步长无效')
+    return [a,b,s],len(range(a,b,s))
+
+def _grid_dims(vx,vy,vz,ranges,strict=False):
+    ix,iy,iz=dimension_identity(vx),dimension_identity(vy),dimension_identity(vz)
+    if len(ix)==len(iy)==1 and ix[0]!=iy[0] and iz.count(ix[0])==iz.count(iy[0])==1:
+        px,py=iz.index(ix[0]),iz.index(iy[0])
+        if vz.shape[px]!=vx.shape[0] or vz.shape[py]!=vy.shape[0]:
+            raise Problem('格点坐标长度与Z的声明维度不一致')
+        if vz.dims[px]!=vx.dims[0] or vz.dims[py]!=vy.dims[0]:
+            raise Problem('格点坐标与Z的维度名称不一致')
+        for i,d in enumerate(vz.dims):
+            if i not in (px,py) and _dimension_range(vz,d,ranges)[1]!=1:
+                raise Problem(f'请先限定 Z 的额外维度 {d} 为一个索引')
+        return px,py
+    # Labelled dimensions are authoritative even when lengths happen to match.
+    if strict or any(getattr(v,'labelled_dims',False) for v in (vx,vy,vz)) or not all(all(re.fullmatch(r'axis\d+',d) for d in v.dims) for v in (vx,vy,vz)):
+        raise Problem('X、Y 必须为两个独立的一维坐标，并与 Z 的实际维度一致；不能因长度相同而配对')
+    return None
+
+def _map_sampling(vs,c,ranges):
+    vx,vy,vz=[vs.get(c.get(k)) for k in ('x','y','z')]
+    if any(v is None for v in (vx,vy,vz)):raise Problem('请选择经度、纬度和二维Z变量')
+    selected_roles=c.get('coordinate_roles',{})
+    if not isinstance(selected_roles,dict):raise Problem('经纬度手动角色参数无效')
+    for k,v,expected in [('x',vx,'lon'),('y',vy,'lat')]:
+        detected=role(v.name,v.attrs,v.shape);declared=role('',v.attrs,v.shape)
+        unit=str(v.attrs.get('units','')).strip().lower()
+        standard=str(v.attrs.get('standard_name','')).strip().lower()
+        if standard in ('projection_x_coordinate','projection_y_coordinate','grid_latitude','grid_longitude'):
+            raise Problem('投影或旋转网格坐标不能直接当作地理经纬度')
+        # An explicit physical unit/CF declaration outranks a guessed name
+        # or a manual role, but an unknown name/unknown unit can be manually
+        # identified given a true independent geographic coordinate range.
+        degree_units={'','unknown','none','n/a','未声明','未知','degrees','degree','deg','°','degrees_east','degree_east','degrees_e','degree_e','degreese','degreee','degrees_north','degree_north','degrees_n','degree_n','degreesn','degreen'}
+        known_nongeo=unit.replace(' ','_') not in degree_units
+        if known_nongeo or declared and declared!=expected:
+            raise Problem('所选经纬度坐标声明了不兼容的物理单位或CF角色')
+        if detected!=expected and selected_roles.get(k)!=expected:
+            raise Problem('地图格点需要已识别的经度与纬度坐标，或明确设置 X 为经度、Y 为纬度')
+    if c.get('time',{}).get('enabled',False):raise Problem('经度坐标不能进行时间转换')
+    px,py=_grid_dims(vx,vy,vz,ranges,strict=True)
+    xd,yd=vx.dims[0],vy.dims[0]
+    xr,nx=_dimension_range(vx,xd,ranges);yr,ny=_dimension_range(vy,yd,ranges)
+    if nx<2 or ny<2:raise Problem('格点地图至少需要两个经度及纬度位置')
+    # Coordinates are cheap one-dimensional reads. Validate the entire chosen
+    # region before display subsampling, so a stride cannot hide a bad axis.
+    x=orient_axis(numeric(vx.take(ranges),c.get('missing',[])))
+    y=orient_axis(numeric(vy.take(ranges),c.get('missing',[])))
+    if y.min() < -90.000001 or y.max()>90.000001 or x.max()-x.min()>360.000001:
+        raise Problem('经纬度范围超出地理坐标定义')
+    opts=c.get('options',{});budget=GRID_LIMIT
+    if opts.get('render_style')!='points' and opts.get('refine_mode','factor')=='factor':
+        fx=number(opts.get('interpolate'),'X 插值倍数',1,1,8)
+        fy=number(opts.get('interpolate_y'),'Y 插值倍数',0,0,8) or fx
+        if fx!=int(fx) or fy!=int(fy):raise Problem('插值倍数必须为整数')
+        budget=max(4,int(GRID_LIMIT//(fx*fy)))
+    sx=sy=1
+    if nx*ny>budget:
+        f=int(np.ceil(np.sqrt(nx*ny/budget)))
+        sx=min(nx-1,f);sy=min(ny-1,f)
+        while int(np.ceil(nx/sx))*int(np.ceil(ny/sy))>budget:
+            ax,ay=int(np.ceil(nx/sx)),int(np.ceil(ny/sy))
+            if (ax>=ay and sx<nx-1) or sy>=ny-1:sx+=1
+            else:sy+=1
+    selected=dict(ranges);selected[xd]=xr;selected[yd]=yr
+    actual=dict(selected);actual[xd]=[xr[0],xr[1],xr[2]*sx];actual[yd]=[yr[0],yr[1],yr[2]*sy]
+    xs=x[::sx];ys=y[::sy]
+    info=dict(source_shape=[int(vy.shape[0]),int(vx.shape[0])],source_variable_shape=list(vz.shape),
+              regional_shape=[ny,nx],display_shape=[len(ys),len(xs)],
+              requested_ranges=selected,read_ranges=actual,auto_stride={'x':sx,'y':sy},
+              decimated=sx>1 or sy>1,purpose='display_only',
+              regional_points=nx*ny,read_points=len(xs)*len(ys),grid_inferred=bool(getattr(vz,'grid_inferred',False)))
+    return actual,xs,ys,info,[float(x.min()),float(x.max()),float(y.min()),float(y.max())],px,py
+
 def model(vars,c):
     timeta=None
     mode=c.get('mode','line');ranges=c.get('ranges',{});miss=c.get('missing',[]);opts=c.get('options',{})
+    sampling=None;map_box=None;grid_order=None;map_coords=None
+    if mode=='map' and c.get('z'):
+        ranges,mx,my,sampling,map_box,px,py=_map_sampling(vars,c,ranges);map_coords={'x':mx,'y':my};grid_order=(px,py)
     def get(k):
         nonlocal timeta
+        if map_coords is not None and k in map_coords:return map_coords[k]
         n=c.get(k)
         if n not in vars:raise Problem('请选择 '+k.upper()+' 变量')
         v=vars[n];a=v.take(ranges)
@@ -99,20 +184,26 @@ def model(vars,c):
     if mode not in ('line','scatter','profile','ts','track','map','heat','contour','vector'):raise Problem('未知图型')
     x=line(get('x'));y=line(get('y'));z=None;u=None;v=None;vec=None
     if mode in ('heat','contour') or (mode=='map' and c.get('z')):
+        if grid_order is None:grid_order=_grid_dims(vars[c['x']],vars[c['y']],vars[c['z']],ranges)
+        # Read the field only once, after selection and any display-only stride.
         z=get('z').squeeze();limit(z.size)
         orient=c.get('transpose','auto')
-        if orient=='yes':z=z.T
-        elif orient=='auto':
-            dims=[d for d,l in zip(vars[c['z']].dims,vars[c['z']].take(ranges).shape) if l>1]
-            if len(dims)==2 and vars[c['x']].dims==[dims[0]] and vars[c['y']].dims==[dims[1]]:z=z.T
-            elif z.shape!=(len(y),len(x)) and z.T.shape==(len(y),len(x)):z=z.T
+        if grid_order is not None:
+            px,py=grid_order;needed=px<py
+            if orient in ('yes','no') and (orient=='yes')!=needed:
+                raise Problem('手动转置与声明的X/Y格点维度冲突，请使用自动转置')
+            if needed:z=z.T
+        elif orient=='yes':z=z.T
+        elif orient=='auto' and z.shape!=(len(y),len(x)) and z.T.shape==(len(y),len(x)):z=z.T
         if z.shape!=(len(y),len(x)):raise Problem(f'Z 的维度 {z.shape} 与坐标 ({len(y)}, {len(x)}) 不一致')
     else:
-        if x.size!=y.size:raise Problem('X 与 Y 的长度不同，请选择对齐的一维变量')
+        if x.size!=y.size:raise Problem('X 与 Y 的长度不同：独立经纬度格点应选择“地图”和二维Z变量，轨迹需同一采样维度')
+        if dimension_identity(vars[c['x']])!=dimension_identity(vars[c['y']]) and (getattr(vars[c['x']],'labelled_dims',False) or getattr(vars[c['y']],'labelled_dims',False)):
+            raise Problem('X 与 Y 不在同一声明采样维度；不能因长度相同而当作轨迹或配对观测')
         limit(len(x))
         if mode=='vector':
             u=line(get('u'));v=line(get('v'))
-            if not(len(u)==len(v)==len(x)):raise Problem('坐标与 U/V 必须在相同采样位置')
+            if not(len(u)==len(v)==len(x)) or any(dimension_identity(vars[c[k]])!=dimension_identity(vars[c['x']]) for k in ('u','v')):raise Problem('坐标与 U/V 必须在相同采样位置及维度')
             if len(x)>3000:raise Problem('矢量图最多 3000 个箭头，请增加维度步长')
     def units(k):
         n=c.get(k,'');return vars[n].attrs.get('units','') if n in vars else ''
@@ -210,13 +301,20 @@ def model(vars,c):
     geo=mode in ('map','track','vector');baseline=None
     if geo:
         from .maps import coast
-        bx,by,box=coast(x,y)
+        bx,by,box=coast(x,y,bounds=map_box)
         if box:
             layout['xaxis']['range']=box[:2];layout['yaxis']['range']=box[2:];layout['xaxis']['autorange']=False;layout['yaxis']['autorange']=False
-            layout['yaxis'].update(scaleanchor='x',scaleratio=1/max(.05,float(np.cos(np.deg2rad((box[2]+box[3])/2)))))
+            # Preserve the geographic bounds. Plotly's default scaleanchor
+            # can enlarge axis ranges to satisfy aspect ratio; limit the
+            # drawn domain instead so the selected region remains exact.
+            layout['xaxis']['constrain']='domain'
+            layout['yaxis'].update(scaleanchor='x',constrain='domain',scaleratio=1/max(.05,float(np.cos(np.deg2rad((box[2]+box[3])/2)))))
             if bx:data.append(dict(type='scatter',mode='lines',x=bx,y=by,line={'color':'#717f78','width':1.1},hoverinfo='skip',name='海岸线'))
             baseline=(bx,by,box)
     notice=[]
+    if sampling is not None:
+        display['sampling']=sampling
+        if sampling['decimated']:notice.append(f"地图显示抽样 X×{sampling['auto_stride']['x']} / Y×{sampling['auto_stride']['y']}（{sampling['read_points']:,}/{sampling['regional_points']:,} 格；原始统计与数据不变）")
     if display.get('smoothing','none')!='none':
         name='高斯平滑' if display['smoothing']=='gaussian' else '滑动平均'
         notice.append(f"{name} X {display['x_width']:g} {display['x_unit']} / Y {display['y_width']:g} {display['y_unit']}")

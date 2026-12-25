@@ -2,7 +2,9 @@
 
 面向海洋观测的中文绘图工作台。用同一套界面读取时间序列、剖面、轨迹与格点场；桌面版在 Windows 本机运行，网页版由自己的服务器运行。两种方式都不会修改输入文件。内置测量数据均为模拟样例，不是现场观测。
 
-## v0.5.0
+## v0.5.1
+
+本版修复独立经纬网格误当轨迹、二维 z 地形误判坐标的问题。全球大 NC/v7.3 先显示元数据，地图先选择地理区域、按显示预算懒读取；文件通过 Windows 原生选择器按只读引用直接打开（不完整复制）。全工作区支持多文件拖放，队列、传输和元数据检查分阶段显示。原 v0.5.0 的科学计算和绘图功能保持。
 
 新增组合绘图、数据质检与海洋计算。六子图共享相容坐标、独立参数，质检区分变量缺测、重复记录与未采样格点，海洋计算保存独立 NC 数据集。保留独立数据格式转换及高分辨率 PNG 输出。可转换全部或所选变量；保留输入、维度、缺测和已声明时间基准。PNG 默认600 DPI，实际重绘，支持自选图幅和桌面另存位置。
 
@@ -14,10 +16,10 @@
 
 ### Windows 用户
 
-v0.5.0 使用公开的版本化 [GitHub Release](https://github.com/wodetiannacao/ocean-data-studio/releases/tag/v0.5.0) 提供长期下载。网页版登录前和登录后的客户端链接指向此处。唯一一次 v0.5.0 发布任务须同一 commit 的 Linux、Docker、Windows CI 全成功且文件校验通过才发布，不会自动发布后续版本。安装包未签名，下载后可对照 SHA256SUMS.txt 和 package-manifest.json 核验。普通 Actions artifact 仍保存7天。
+v0.5.1 使用公开的版本化 [GitHub Release](https://github.com/wodetiannacao/ocean-data-studio/releases/tag/v0.5.1) 提供长期下载。网页版登录前和登录后的客户端链接指向此处。唯一一次 v0.5.1 发布任务须同一 commit 的 Linux、Docker、Windows CI 全成功且文件校验通过才发布，不会自动发布后续版本。安装包未签名，下载后可对照 SHA256SUMS.txt 和 package-manifest.json 核验。普通 Actions artifact 仍保存7天。
 
-- 安装版：[OceanDataStudio-0.5.0-Windows-x64-Setup.exe](https://github.com/wodetiannacao/ocean-data-studio/releases/download/v0.5.0/OceanDataStudio-0.5.0-Windows-x64-Setup.exe)。
-- 便携版：完整解压 [OceanDataStudio-0.5.0-Windows-x64-portable.zip](https://github.com/wodetiannacao/ocean-data-studio/releases/download/v0.5.0/OceanDataStudio-0.5.0-Windows-x64-portable.zip) 后双击文件夹中的 `OceanDataStudio.exe`，不可单独移动 EXE。
+- 安装版：[OceanDataStudio-0.5.1-Windows-x64-Setup.exe](https://github.com/wodetiannacao/ocean-data-studio/releases/download/v0.5.1/OceanDataStudio-0.5.1-Windows-x64-Setup.exe)。
+- 便携版：完整解压 [OceanDataStudio-0.5.1-Windows-x64-portable.zip](https://github.com/wodetiannacao/ocean-data-studio/releases/download/v0.5.1/OceanDataStudio-0.5.1-Windows-x64-portable.zip) 后双击文件夹中的 `OceanDataStudio.exe`，不可单独移动 EXE。
 - 要求 Windows x64，安装 Microsoft Edge **WebView2 Runtime**。如果缺少 Runtime，程序会明确提示并退出。无网电脑需预先准备微软官方 **x64 Evergreen Standalone Installer（完整离线版）**。安装包不内置 WebView2，不使用在线 bootstrapper 冒充离线安装。桌面主程序、前端、样例和底图离线运行，不需要 Node 或 Python。CI 对冻结程序、解压后的便携程序及安装后的程序进行实际回环服务/绘图导出自检；图形窗口交互、WebView2 兼容性和真实用户数据仍需在目标 Windows 上实测。
 - 自行构建：使用 Python 3.12 x64、Node 20+ 和 Inno Setup 6；在项目根目录依次执行 `npm ci --ignore-scripts`、`npm run assets`、`powershell -ExecutionPolicy RemoteSigned -File scripts/build-windows.ps1`。构建过程需要下载依赖，运行已经构建好的程序不需要。
 
@@ -94,6 +96,15 @@ python -m ocean
 ### 高分辨率 PNG
 
 右侧「导出」设置 PNG DPI 和图幅宽高（英寸）；默认600 DPI、10×5.6英寸，即6000×3360像素。允许72–1200 DPI、每边2–30英寸，最终最大3600万像素且单边不超过16000。使用同一已应用绘图设置和实际处理数组重新渲染，而非放大预览；图幅/DPI不改变绘图预览或原始统计。参数 JSON 记录输出尺寸，实际 PNG 包含对应物理分辨率。
+
+### 全球地形 / 大型经纬格点与高效导入
+
+- 独立一维经纬度轴及符合实际声明维度的二维数据自动选择地图（包括 ETOPO 类 z）。二维地形不是一维探头深度；CRS/坐标参考信息单列。真正的轨迹使用同行经纬度记录；不能仅因经纬长度碰巧相同而将独立网格当作轨迹。
+- 地理区域输入原始经度、纬度范围。先裁剪区域，再按最多15万显示点的预算采样读取 NC 或可切片 MAT v7.3，避免读取全球完整二维数据。显示自动步长仅用于图形，界面报告选区原始网格、实际显示网格及步长；不会写入原始数据或默认统计选区。缩小区域可恢复全分辨率显示；统计/数据导出仍按明确原始选区及原有限额执行，不以抽样替代原始统计。PNG 600 DPI 真实重绘同一已应用显示采样和区域，并非把全球网格全部输出为原始分辨率。
+- Windows 桌面点「导入数据」调用本机原生多文件选择器，通过受信任窗口选择的本地原文件注册临时只读引用，不整文件复制，不暴露源路径，不接受来自网页的任意路径。引用仅当前桌面会话有效；文件改变/移动时提醒移除并重新选择，移除或退出不会删除原始文件。
+- 网页仍需要将本地文件流式传输至私有会话磁盘副本；标准 DOM 的拖拽无法提供受信任原生文件路径时，桌面也采用本机回环临时副本作为安全后备。桌面拖放不会把文件发送至外网。文件选择与整个工作区拖放均支持多文件队列；可取消仍在传输的文件、停止剩余队列。已收到且正在检查元数据的文件安全完成，不会声称已经强行取消后台解析。
+- 数据集注册后先显示变量元数据，再绘图；大非格点数据请选择合理选区。普通文本/Excel先显示有界表头预览，确认导入规则后解析完整表格；无需为修改导入参数重复传输。导入记录列出传输、元数据读取和合计时间，绘图耗时单独在状态栏显示。实际耗时与设备磁盘、文件压缩/结构、网络及选区相关；没有将模拟性能等同真实用户文件。
+- 仅支持已声明的一维轴的规则矩形格点；复杂曲线网格、位置未知、投影坐标或跨日期变更线的区域需明确选择适用方法，不自动伪装为普通经纬度。原始数值和单位保持不变。
 
 ### 组合绘图
 

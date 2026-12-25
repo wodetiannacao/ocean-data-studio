@@ -2,6 +2,7 @@
 from pathlib import Path
 import os,re,secrets,shutil,threading,time
 from .data import Problem
+from fastapi import HTTPException
 
 class DesktopSaves:
     def __init__(self):
@@ -38,8 +39,26 @@ def copy_new_file(source,dest):
         raise Problem('无法保存到所选位置，请检查权限和磁盘空间') from e
 
 class SaveBridge:
-    def __init__(self,tickets,webview):
-        self._tickets=tickets;self._webview=webview;self._window=None
+    def __init__(self,tickets,webview,store=None):
+        self._tickets=tickets;self._webview=webview;self._window=None;self._store=store
+        self._dialog_lock=threading.Lock()
+    def choose_files(self,ticket):
+        # This bridge accepts only an opaque authenticated-session capability.
+        # A webpage cannot provide a path, even if it knows the local filesystem.
+        if self._store is None:return {'status':'error','detail':'本机文件选择功能不可用'}
+        try:
+            key=self._store.consume_native_prepare(ticket)
+            with self._dialog_lock:
+                enum=getattr(self._webview,'FileDialog',None)
+                typ=getattr(enum,'OPEN',None) if enum else None
+                if typ is None:typ=self._webview.OPEN_DIALOG
+                chosen=self._window.create_file_dialog(typ,allow_multiple=True,file_types=('观测数据 (*.nc;*.nc4;*.cdf;*.mat;*.csv;*.txt;*.tsv;*.xls;*.xlsx)',))
+            if not chosen:return {'status':'cancelled','files':[]}
+            if isinstance(chosen,(str,Path)):chosen=[chosen]
+            files=self._store.stage_native_selection(key,chosen)
+            return {'status':'selected','files':files}
+        except HTTPException as e:return {'status':'error','detail':e.detail}
+        except Exception:return {'status':'error','detail':'本机文件选择窗口未能完成，请重试或使用普通导入'}
     def save_result(self,ticket):
         source=None
         try:

@@ -62,5 +62,22 @@ if os.getenv('OCEAN_TEST_LARGE')=='1':
         assert next(dest.rglob(info['id']+'.nc')).stat().st_size==size
         assert json.loads(request('/api/file/'+info['id']+'/stats',{'var':'temperature','ranges':{'record':[0,10]}}))['mean']==4.5
         print(f'PASS: {size} byte NC streamed to protected Docker disk volume /data; exact selected mean 4.5')
+        # Populated synthetic grid uploaded through the live Docker service.
+        gp=Path(d)/'synthetic-bed.nc';lon=np.linspace(-179.7,179.7,720);lat=np.linspace(89.7,-89.7,360)
+        with nc.Dataset(gp,'w') as f:
+            for key,arr,unit in [('lon',lon,'degrees_east'),('lat',lat,'degrees_north')]:
+                f.createDimension(key,len(arr));v=f.createVariable(key,'f8',(key,));v.units=unit;v[:]=arr
+            z=f.createVariable('z','f4',('lat','lon'),zlib=True,chunksizes=(60,120));z.units='m';z.long_name='synthetic elevation';z[:]=lat[:,None]+lon[None,:]
+        with gp.open('rb') as fp:
+            req=urllib.request.Request(base+'/api/upload',data=fp,headers={'X-Ocean-Request':'1','X-Filename':'synthetic-bed.nc','Content-Length':str(gp.stat().st_size)},method='POST')
+            with opener.open(req,timeout=45) as r:gi=json.loads(r.read())
+        assert gi['source']=='upload' and 'inspect_ms' in gi['timings'] and any(x['name']=='z' and x['role']=='elevation' and x['grid_candidates'] for x in gi['variables'])
+        gid=gi['id'];cfg={'mode':'map','x':'lon','y':'lat','z':'z','options':{'reverse_y':False,'isolines':False}}
+        gs=json.loads(request(f'/api/file/{gid}/plot',cfg))['display']['sampling']
+        assert gs['regional_points']==259200 and gs['read_points']<=150000 and gs['decimated']
+        region={**cfg,'coordinates':[{'variable':'lon','min':109,'max':119},{'variable':'lat','min':16,'max':22}]}
+        r=json.loads(request(f'/api/file/{gid}/plot',region))['display']['sampling'];assert not r['decimated']
+        assert json.loads(request(f'/api/file/{gid}/stats',{**region,'var':'z'}))['total']==r['regional_points']
+        print('PASS: actual Docker geographic-grid metadata, bounded lazy global plot and original regional stats')
 request('/api/logout',{})
 print('PASS: Compose built container, private loopback authentication, NC enhanced plotting/PNG and raw statistics')

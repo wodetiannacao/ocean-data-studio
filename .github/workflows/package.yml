@@ -38,6 +38,7 @@ jobs:
       - run: CHROME_BIN="$(python -c 'from playwright.sync_api import sync_playwright; p=sync_playwright().start(); print(p.chromium.executable_path); p.stop()')" python scripts/browser_smoke.py
       - run: CHROME_BIN="$(python -c 'from playwright.sync_api import sync_playwright; p=sync_playwright().start(); print(p.chromium.executable_path); p.stop()')" python scripts/auth_browser_smoke.py
       - run: CHROME_BIN="$(python -c 'from playwright.sync_api import sync_playwright; p=sync_playwright().start(); print(p.chromium.executable_path); p.stop()')" python scripts/browser_v05_smoke.py
+      - run: CHROME_BIN="$(python -c 'from playwright.sync_api import sync_playwright; p=sync_playwright().start(); print(p.chromium.executable_path); p.stop()')" python scripts/browser_v051_smoke.py
   web-container:
     runs-on: ubuntu-latest
     timeout-minutes: 16
@@ -69,7 +70,7 @@ jobs:
         run: ./scripts/build-windows.ps1
       - uses: actions/upload-artifact@v4
         with:
-          name: OceanDataStudio-0.5.0-Windows-x64
+          name: OceanDataStudio-0.5.1-Windows-x64
           retention-days: 7
           if-no-files-found: error
           path: |
@@ -81,12 +82,12 @@ jobs:
             dist/SHA256SUMS.txt
             dist/package-manifest.json
 
-  release-v050:
-    # Explicit one-time publication authorized for v0.5.0 only. Normal main
+  release-v051:
+    # Explicit one-time publication authorized for v0.5.1 only. Normal main
     # pushes, future versions and workflow_dispatch do not publish a Release.
     if: >-
       github.repository == 'wodetiannacao/ocean-data-studio' && github.event_name == 'push' &&
-      github.ref == 'refs/heads/main' && github.event.head_commit.message == 'Release v0.5.0: verified ocean workspaces'
+      github.ref == 'refs/heads/main' && github.event.head_commit.message == 'Release v0.5.1: verified regional map and import fixes'
     needs: [verify, web-container, windows-x64]
     runs-on: ubuntu-latest
     timeout-minutes: 12
@@ -99,7 +100,7 @@ jobs:
           ref: ${{ github.sha }}
       - uses: actions/download-artifact@v4
         with:
-          name: OceanDataStudio-0.5.0-Windows-x64
+          name: OceanDataStudio-0.5.1-Windows-x64
           path: verified-package
       - name: Verify exact same-run package files and release version
         shell: bash
@@ -109,15 +110,15 @@ jobs:
           import hashlib,json,re
           from pathlib import Path
           root=Path("verified-package")
-          assert "__version__='0.5.0'" in Path("ocean/__init__.py").read_text()
-          files=["OceanDataStudio-0.5.0-Windows-x64-Setup.exe","OceanDataStudio-0.5.0-Windows-x64-portable.zip"]
+          assert "__version__='0.5.1'" in Path("ocean/__init__.py").read_text()
+          files=["OceanDataStudio-0.5.1-Windows-x64-Setup.exe","OceanDataStudio-0.5.1-Windows-x64-portable.zip"]
           reports=["frozen-smoke.txt","portable-smoke.txt","installed-smoke.txt"]
           expected=set(files+reports+["SHA256SUMS.txt","package-manifest.json"])
           assert set(p.name for p in root.iterdir())==expected and all(p.is_file() and not p.is_symlink() for p in root.iterdir())
           manifest=json.loads((root/"package-manifest.json").read_text(encoding="utf-8-sig"))
-          assert manifest["version"]=="0.5.0" and manifest["platform"]=="Windows x64"
+          assert manifest["version"]=="0.5.1" and manifest["platform"]=="Windows x64"
           assert all(manifest[k]=="PASS" for k in ("frozen_smoke","portable_smoke","installed_smoke"))
-          assert all((root/n).read_text(encoding="utf-8-sig").startswith("PASS: v0.5.0") for n in reports)
+          assert all((root/n).read_text(encoding="utf-8-sig").startswith("PASS: v0.5.1") for n in reports)
           expected_hashes={x["name"]:(x["sha256"],x["bytes"]) for x in manifest["files"]}
           checks=dict((line.split()[1],line.split()[0]) for line in (root/"SHA256SUMS.txt").read_text().splitlines() if line.strip())
           assert set(expected_hashes)==set(files)==set(checks)
@@ -126,24 +127,24 @@ jobs:
               assert (digest,(root/name).stat().st_size)==expected_hashes[name] and checks[name]==digest
               print("VERIFIED",name,(root/name).stat().st_size,digest)
           PYTHON
-      - name: Publish only v0.5.0 verified Windows assets
+      - name: Publish only v0.5.1 verified Windows assets
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         shell: bash
         run: |
-          if gh release view v0.5.0 >/dev/null 2>&1; then echo "Existing release will not be overwritten"; exit 1; fi
+          if gh release view v0.5.1 >/dev/null 2>&1; then echo "Existing release will not be overwritten"; exit 1; fi
           cd verified-package
-          gh release create v0.5.0 --target "$GITHUB_SHA" --title "Ocean Data Studio v0.5.0" --notes "Windows x64 unsigned development build. Includes multi-panel plotting, observation QC, ocean calculations, format exchange, and 600 DPI export. All Linux, Docker and Windows packaged smoke tests passed. Requires Microsoft Edge WebView2 Runtime; use the official full x64 Evergreen Standalone Installer for offline setup. The graphical WebView2 dialog was not manually tested. Verify SHA256SUMS.txt before installing."             OceanDataStudio-0.5.0-Windows-x64-Setup.exe             OceanDataStudio-0.5.0-Windows-x64-portable.zip SHA256SUMS.txt package-manifest.json
-          test "$(gh api "repos/$GH_REPO/git/ref/tags/v0.5.0" --jq .object.sha)" = "$GITHUB_SHA"
-          gh api "repos/$GH_REPO/releases/tags/v0.5.0" > /tmp/ocean-release-050.json
+          gh release create v0.5.1 --target "$GITHUB_SHA" --title "Ocean Data Studio v0.5.1" --notes "Windows x64 unsigned development build. Fixes rectilinear geographic grid detection, lazy regional rendering, workspace drop queue, and read-only native file references. Retains multi-panel plotting, QC and 600 DPI export. All Linux, Docker and Windows packaged smoke tests passed. Requires Microsoft Edge WebView2 Runtime; use the official full x64 Evergreen Standalone Installer for offline setup. The graphical WebView2 native file chooser and physical Windows mouse drag were not manually tested. Verify SHA256SUMS.txt before installing."             OceanDataStudio-0.5.1-Windows-x64-Setup.exe             OceanDataStudio-0.5.1-Windows-x64-portable.zip SHA256SUMS.txt package-manifest.json
+          test "$(gh api "repos/$GH_REPO/git/ref/tags/v0.5.1" --jq .object.sha)" = "$GITHUB_SHA"
+          gh api "repos/$GH_REPO/releases/tags/v0.5.1" > /tmp/ocean-release-051.json
           python3 - <<'PYTHON'
           import json
           from pathlib import Path
-          r=json.loads(Path("/tmp/ocean-release-050.json").read_text());assert r["tag_name"]=="v0.5.0" and not r["draft"]
-          names={"OceanDataStudio-0.5.0-Windows-x64-Setup.exe","OceanDataStudio-0.5.0-Windows-x64-portable.zip","SHA256SUMS.txt","package-manifest.json"}
+          r=json.loads(Path("/tmp/ocean-release-051.json").read_text());assert r["tag_name"]=="v0.5.1" and not r["draft"]
+          names={"OceanDataStudio-0.5.1-Windows-x64-Setup.exe","OceanDataStudio-0.5.1-Windows-x64-portable.zip","SHA256SUMS.txt","package-manifest.json"}
           assert {x["name"] for x in r["assets"]}==names
           for a in r["assets"]:
-              assert a["size"]==Path(a["name"]).stat().st_size and a["browser_download_url"].startswith("https://github.com/wodetiannacao/ocean-data-studio/releases/download/v0.5.0/")
+              assert a["size"]==Path(a["name"]).stat().st_size and a["browser_download_url"].startswith("https://github.com/wodetiannacao/ocean-data-studio/releases/download/v0.5.1/")
           print("PUBLIC RELEASE VERIFIED",r["html_url"],json.dumps([{k:a.get(k) for k in ("name","size","digest","browser_download_url")} for a in r["assets"]]))
           PYTHON

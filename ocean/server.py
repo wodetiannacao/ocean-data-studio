@@ -77,7 +77,9 @@ def create_app(password=None,root=None,*,desktop=False,policy=None,clock=time.ti
             if token and not getattr(req.state,'logout_auth',False):cookie(resp,token)
         return resp
     @app.exception_handler(Problem)
-    async def error(_,e):return JSONResponse({'detail':str(e)[:500]},status_code=422)
+    async def error(r,e):
+        message=store.redact_native(r.cookies.get('ocean_session',''),str(e)) if policy.desktop else str(e)
+        return JSONResponse({'detail':message[:500]},status_code=422)
     @contextmanager
     def lease(r):
         if policy.desktop:
@@ -147,14 +149,41 @@ def create_app(password=None,root=None,*,desktop=False,policy=None,clock=time.ti
         ext=Path(name).suffix.lower()
         if ext not in ALLOWED:raise Problem('文件扩展名不支持')
         return name,ext
-    def resolve(f,fid):
-        if not re.fullmatch('[a-f0-9]{24}',fid):raise HTTPException(404)
+    def resolve(s,fid):
+        f=s.folder
+        if not isinstance(fid,str) or not re.fullmatch('[a-f0-9]{24}',fid):raise HTTPException(404)
         if not (f/(fid+'.name')).is_file():raise HTTPException(404,'当前会话没有这个数据集')
+        local=store.native_path(s,fid) if policy.desktop else None
+        if local is not None:return local
         p=next((p for p in f.glob(fid+'.*') if p.suffix in ALLOWED and p.is_file() and not p.is_symlink()),None)
         if p is None:raise HTTPException(404,'当前会话文件已不可用')
         return p
-    def read_settings(p):
-        side=p.with_suffix('.json')
+    @contextmanager
+    def checked_opened(s,fid,*args):
+        path=resolve(s,fid)
+        try:
+            with opened(path,*args) as bundle:yield bundle
+        finally:
+            if fid in s.references:store.native_path(s,fid)
+    def diagnostic(s,e,limit=220):
+        # Never forward low-level native reader exceptions (they can include
+        # an arbitrarily escaped absolute pathname). Our Problem messages are
+        # redacted in full before limiting their displayed length.
+        if s.references and not isinstance(e,Problem):return '本机数据读取或参数异常（'+type(e).__name__+'）'
+        return store.redact_native(s.key,str(e))[:limit]
+    def native_diagnostics(s,info):
+        if not s.references:return info
+        data=dict(info);tab=data.get('table_import')
+        def scrub(row):
+            row=dict(row)
+            if isinstance(row.get('error'),str):row['error']=store.redact_native(s.key,row['error'])[:400]
+            if isinstance(row.get('warnings'),list):row['warnings']=[store.redact_native(s.key,x) if isinstance(x,str) else x for x in row['warnings']]
+            return row
+        data=scrub(data)
+        if isinstance(tab,dict):data['table_import']=scrub(tab)
+        return data
+    def read_settings(s,fid):
+        side=s.folder/(fid+'.json')
         if not side.exists():return {}
         return json.loads(side.read_text(encoding='utf8'))
     def atomic_write(path,content):
@@ -171,9 +200,9 @@ def create_app(password=None,root=None,*,desktop=False,policy=None,clock=time.ti
     def table_info(p,opts):
         try:return preview_table(p,opts)
         except (Problem,ValueError,TypeError,OSError) as e:
-            message=str(e)[:400] if isinstance(e,Problem) else '读取预览失败，请检查格式或参数（'+type(e).__name__+'）'
+            message=str(e) if isinstance(e,Problem) else '读取预览失败，请检查格式或参数（'+type(e).__name__+'）'
             return {'kind':'excel' if p.suffix in ('.xls','.xlsx') else 'text','settings':opts,'sheets':[],'headers':[],'rows':[],'raw':[],'warnings':[],'error':message,'time_preview':None}
-    def inspect_uploaded(p,options=None):
+    def inspect_uploaded(p,options=None,preview_only=False):
         opts=options or {}
         if not is_table(p):return inspect(p)
         try:exchange=read_metadata(p)
@@ -181,30 +210,58 @@ def create_app(password=None,root=None,*,desktop=False,policy=None,clock=time.ti
         except (ValueError,TypeError,OSError,zipfile.BadZipFile):exchange=None
         if exchange is not None:return inspect(p)
         tab=table_info(p,opts)
+        if preview_only:
+            return {'variables':[],'sheets':tab.get('sheets',[]),'table_import':tab,'import_required':True,'deferred':True}
         try:
             if tab['error']:raise Problem(tab['error'])
             info=inspect(p,options=tab['settings'])
             return {**info,'table_import':tab,'import_required':False}
         except Problem as e:
             # The file remains private and selectable for manual encoding/header repair.
-            tab['error']=str(e)[:400]
+            tab['error']=str(e)
             return {'variables':[],'sheets':tab.get('sheets',[]),'table_import':tab,'import_required':True}
-    def finalize(ticket,name):
+    def cache_info(s,fid,info):
+        # Only bounded metadata/preview dictionaries, never data arrays or source paths.
+        if len(json.dumps(info,ensure_ascii=False,default=str).encode('utf8'))>512*1024:return
+        with store.lock:
+            s.metadata.pop(fid,None)
+            while len(s.metadata)>=8:s.metadata.pop(next(iter(s.metadata)))
+            s.metadata[fid]=info
+    def record_table(sdir,fid,info):
+        tab=info.get('table_import');pending=sdir/(fid+'.pending')
+        if tab and not tab.get('error'):
+            atomic_write(sdir/(fid+'.json'),json.dumps(tab['settings'],ensure_ascii=False))
+        if info.get('deferred'):atomic_write(pending,'1')
+        else:pending.unlink(missing_ok=True)
+    def timing(transfer_ms,inspect_start,total_start=None):
+        inspect_ms=max(0,round((time.monotonic()-inspect_start)*1000,2))
+        total_ms=max(0,round((time.monotonic()-total_start)*1000,2)) if total_start is not None else round(transfer_ms+inspect_ms,2)
+        return {'transfer_ms':transfer_ms,'inspect_ms':inspect_ms,'total_ms':total_ms}
+    def source_info(s,fid):
+        ref=s.references.get(fid)
+        if ref:return {'source':'native','bytes':ref.size,'changed':not ref.unchanged()}
+        side=s.folder/(fid+'.source')
+        src=side.read_text(encoding='utf8') if side.is_file() else 'upload'
+        return {'source':src,'bytes':resolve(s,fid).stat().st_size,'changed':False}
+    def finalize(ticket,name,source='upload',transfer_ms=0,total_start=None):
+        inspect_start=time.monotonic()
         store.received(ticket)
         if ticket.part.stat().st_size!=ticket.written:raise OSError('Incomplete disk write')
         os.replace(ticket.part,ticket.final)
-        info=inspect_uploaded(ticket.final)
+        info=inspect_uploaded(ticket.final,preview_only=(source=='upload'))
         with store.lock:
-            if info.get('table_import') and not info.get('import_required'):
-                atomic_write(ticket.final.with_suffix('.json'),json.dumps(info['table_import']['settings'],ensure_ascii=False))
+            record_table(ticket.folder,ticket.fid,info)
+            atomic_write(ticket.folder/(ticket.fid+'.source'),source)
             atomic_write(ticket.folder/(ticket.fid+'.name'),name)
             store.finish(ticket)
-        return {'id':ticket.fid,'name':name,'bytes':ticket.written,**info}
-    async def save_stream(s,name,suffix,expected,stream,check_disconnect=None):
+            session=next((s for s in store.sessions.values() if s.folder==ticket.folder),None)
+            if session:cache_info(session,ticket.fid,info)
+        return {'id':ticket.fid,'name':name,'bytes':ticket.written,'source':source,'changed':False,**info,'timings':timing(transfer_ms,inspect_start,total_start)}
+    async def save_stream(s,name,suffix,expected,stream,check_disconnect=None,source='upload'):
+        start=time.monotonic()
         ticket=store.begin(s.folder,suffix,expected)
         success=False
         try:
-            start=time.monotonic()
             with os.fdopen(os.open(ticket.part,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600),'wb') as fp:
                 it=stream.__aiter__()
                 while True:
@@ -220,7 +277,8 @@ def create_app(password=None,root=None,*,desktop=False,policy=None,clock=time.ti
                         store.recorded(ticket,len(piece))
                 await run_in_threadpool(fp.flush)
             if check_disconnect and await check_disconnect():raise HTTPException(400,'上传中断，已清理临时文件')
-            ret=await run_in_threadpool(finalize,ticket,name)
+            transfer_ms=round((time.monotonic()-start)*1000,2)
+            ret=await run_in_threadpool(finalize,ticket,name,source,transfer_ms,start)
             if check_disconnect and await check_disconnect():raise HTTPException(400,'上传中断，已清理临时文件')
             success=True;return ret
         except ClientDisconnect:raise HTTPException(400,'上传中断，已清理临时文件')
@@ -230,7 +288,43 @@ def create_app(password=None,root=None,*,desktop=False,policy=None,clock=time.ti
     @app.get('/api/files')
     def files(r:Request):
         with lease(r) as s:
-            return [{'id':p.stem,'name':p.read_text(encoding='utf8'),'bytes':resolve(s.folder,p.stem).stat().st_size} for p in sorted(s.folder.glob('*.name'))]
+            return [{'id':p.stem,'name':p.read_text(encoding='utf8'),**source_info(s,p.stem)} for p in sorted(s.folder.glob('*.name'))]
+    @app.post('/api/native-import/prepare')
+    async def native_prepare(r:Request):
+        if not policy.desktop:raise HTTPException(404)
+        with lease(r) as s:
+            q=await obj(r)
+            if q:raise Problem('本机选择请求不能包含文件路径或其他参数')
+            return {'ticket':store.prepare_native(s)}
+    @app.post('/api/native-import/claim')
+    async def native_claim(r:Request):
+        if not policy.desktop:raise HTTPException(404)
+        with lease(r) as s:
+            q=await obj(r)
+            if set(q)!= {'ticket'}:raise Problem('本机导入只能使用系统文件选择票据')
+            started=time.monotonic()
+            def run():
+                fid,ref=store.claim_native_reference(s,q.get('ticket'))
+                inspect_started=time.monotonic()
+                try:
+                    info=native_diagnostics(s,inspect_uploaded(ref.path,preview_only=True))
+                    store.native_path(s,fid)
+                    with store.lock:
+                        if s.closing:raise HTTPException(401,'本机文件会话已关闭')
+                        record_table(s.folder,fid,info)
+                        atomic_write(s.folder/(fid+'.name'),ref.name)
+                        cache_info(s,fid,info)
+                    return {'id':fid,'name':ref.name,'bytes':ref.size,'source':'native','changed':False,**info,'timings':timing(0,inspect_started,started)}
+                except BaseException as e:
+                    message=store.redact_native(s.key,str(e))
+                    store.release_native_reference(s,fid)
+                    for ext in ('.json','.name','.json.part','.name.part','.pending','.pending.part'):
+                        (s.folder/(fid+ext)).unlink(missing_ok=True)
+                    if isinstance(e,Problem):raise Problem(message) from None
+                    if isinstance(e,HTTPException):raise
+                    if isinstance(e,Exception):raise Problem('无法读取所选本机文件（'+type(e).__name__+'）') from None
+                    raise
+            async with limits:return await run_in_threadpool(run)
     @app.post('/api/upload')
     async def upload(r:Request):
         with lease(r) as s:
@@ -251,39 +345,58 @@ def create_app(password=None,root=None,*,desktop=False,policy=None,clock=time.ti
                         a=await run_in_threadpool(f.read,1024**2)
                         if not a:break
                         yield a
-            async with limits:return await save_stream(s,name,p.suffix,p.stat().st_size,stream())
+            async with limits:return await save_stream(s,name,p.suffix,p.stat().st_size,stream(),source='sample')
     @app.delete('/api/file/{fid}')
     def delete(fid:str,r:Request):
         with lease(r) as s,store.lock:
             if s.active>1:raise HTTPException(409,'当前会话仍有任务正在处理，稍后再移除此文件')
-            p=resolve(s.folder,fid);p.unlink();(s.folder/(fid+'.name')).unlink();p.with_suffix('.json').unlink(missing_ok=True);return {'ok':True}
+            if not re.fullmatch('[a-f0-9]{24}',fid) or not (s.folder/(fid+'.name')).is_file():raise HTTPException(404)
+            if fid in s.references:store.release_native_reference(s,fid)
+            else:resolve(s,fid).unlink()
+            (s.folder/(fid+'.name')).unlink();(s.folder/(fid+'.json')).unlink(missing_ok=True);(s.folder/(fid+'.source')).unlink(missing_ok=True);(s.folder/(fid+'.pending')).unlink(missing_ok=True);s.metadata.pop(fid,None);return {'ok':True}
     @app.get('/api/file/{fid}')
     async def read(fid:str,r:Request,sheet:str|None=None):
         with lease(r) as s:
-            p=resolve(s.folder,fid);opts=read_settings(p)
+            p=resolve(s,fid);opts=read_settings(s,fid)
             if sheet:opts={**opts,'sheet':sheet}
-            async with limits:return await run_in_threadpool(inspect_uploaded,p,opts)
+            def run():
+                started=time.monotonic()
+                with store.lock:cached=s.metadata.get(fid) if not sheet else None
+                info=cached if cached is not None else native_diagnostics(s,inspect_uploaded(p,opts,preview_only=(s.folder/(fid+'.pending')).is_file()))
+                if fid in s.references:store.native_path(s,fid)
+                if cached is None and not sheet:cache_info(s,fid,info)
+                return {'id':fid,'name':(s.folder/(fid+'.name')).read_text(encoding='utf8'),**source_info(s,fid),**info,'cached_metadata':cached is not None,'timings':timing(0,started,started)}
+            async with limits:return await run_in_threadpool(run)
+    def ensure_ordinary_table(p):
+        if not is_table(p):raise Problem('此功能适用于普通 TXT、CSV、TSV、Excel 表格')
+        try:meta=read_metadata(p)
+        except Problem:raise
+        except (ValueError,TypeError,OSError,zipfile.BadZipFile):meta=None
+        if meta is not None:raise Problem('此功能不适用于结构化转换文件')
     @app.post('/api/file/{fid}/import-preview')
     async def import_preview(fid:str,r:Request):
         with lease(r) as s:
-            p=resolve(s.folder,fid)
-            if not is_table(p) or read_metadata(p) is not None:raise Problem('此功能适用于普通 TXT、CSV、TSV、Excel 表格')
+            p=resolve(s,fid)
             opts=await obj(r)
-            async with limits:return await run_in_threadpool(table_info,p,opts)
+            def run():
+                started=time.monotonic();ensure_ordinary_table(p);tab=native_diagnostics(s,table_info(p,opts))
+                if fid in s.references:store.native_path(s,fid)
+                return {**tab,'timings':timing(0,started,started)}
+            async with limits:return await run_in_threadpool(run)
     @app.post('/api/file/{fid}/import-settings')
     async def import_settings(fid:str,r:Request):
         with lease(r) as s:
-            p=resolve(s.folder,fid)
-            if not is_table(p) or read_metadata(p) is not None:raise Problem('此功能适用于普通表格文件')
+            p=resolve(s,fid)
             opts=await obj(r)
             def run():
-                info=inspect_uploaded(p,opts)
+                started=time.monotonic();ensure_ordinary_table(p);info=native_diagnostics(s,inspect_uploaded(p,opts))
+                if fid in s.references:store.native_path(s,fid)
                 if info.get('import_required'):raise Problem(info['table_import']['error'])
                 with store.lock:
                     # Unique file per session. Refuse concurrent configuration changes.
                     if s.active>1:raise HTTPException(409,'请等待当前会话任务完成再应用导入设置')
-                    atomic_write(p.with_suffix('.json'),json.dumps(info['table_import']['settings'],ensure_ascii=False))
-                return info
+                    record_table(s.folder,fid,info);cache_info(s,fid,info)
+                return {**info,**source_info(s,fid),'timings':timing(0,started,started)}
             async with limits:return await run_in_threadpool(run)
     def result_path(s,suffix):return s.folder/('.result-'+os.urandom(12).hex()+'.'+suffix)
     def result_name(s,fid,suffix,tag):
@@ -299,22 +412,22 @@ def create_app(password=None,root=None,*,desktop=False,policy=None,clock=time.ti
     @app.post('/api/file/{fid}/convert-preview')
     async def convert_preview(fid:str,r:Request):
         with lease(r) as s:
-            p=resolve(s.folder,fid);q=await obj(r)
+            p=resolve(s,fid);q=await obj(r)
             def run():
-                with opened(p,q.get('sheet'),read_settings(p)) as (vs,_):return conversion_plan(p,vs,q)
+                with checked_opened(s,fid,q.get('sheet'),read_settings(s,fid)) as (vs,_):return conversion_plan(p,vs,q)
             try:
                 async with limits:return await run_in_threadpool(run)
-            except (ValueError,TypeError,OSError,KeyError) as e:raise Problem('无法生成转换预览：'+str(e)[:180])
+            except (ValueError,TypeError,OSError,KeyError) as e:raise Problem('无法生成转换预览：'+diagnostic(s,e,180))
     @app.post('/api/file/{fid}/convert-export')
     async def convert_export(fid:str,r:Request):
         with lease(r) as s:
-            p=resolve(s.folder,fid);q=await obj(r)
+            p=resolve(s,fid);q=await obj(r)
             def run():
                 target=q.get('target')
                 if target not in ('nc','mat','csv','txt','xlsx'):raise Problem('目标格式不支持')
                 path=result_path(s,target)
                 try:
-                    with opened(p,q.get('sheet'),read_settings(p)) as (vs,_):
+                    with checked_opened(s,fid,q.get('sheet'),read_settings(s,fid)) as (vs,_):
                         pp=conversion_plan(p,vs,q)
                         if not pp['ready']:raise Problem('；'.join(pp['errors']) or '请先确认预览中的结构保留提示')
                         with store.lock:store._disk(min(128*1024**2,max(4*1024**2,pp['estimated_bytes']*3)))
@@ -323,7 +436,7 @@ def create_app(password=None,root=None,*,desktop=False,policy=None,clock=time.ti
                 except BaseException:path.unlink(missing_ok=True);raise
             try:
                 async with limits:return await run_in_threadpool(run)
-            except (ValueError,TypeError,OSError,KeyError,OverflowError) as e:raise Problem('格式转换失败：'+str(e)[:180])
+            except (ValueError,TypeError,OSError,KeyError,OverflowError) as e:raise Problem('格式转换失败：'+diagnostic(s,e,180))
     def generated_response(s, fid, suffix, tag, binary, q):
         if q.get('save_mode')=='desktop':
             if not saves:raise Problem('网页端请使用浏览器下载')
@@ -348,9 +461,9 @@ def create_app(password=None,root=None,*,desktop=False,policy=None,clock=time.ti
                     if not isinstance(item,dict) or not isinstance(item.get('config'),dict):raise Problem('子图参数无效')
                     fid=item.get('id')
                     if not isinstance(fid,str):raise Problem('子图数据集无效')
-                    p=resolve(s.folder,fid);first=first or fid
+                    p=resolve(s,fid);first=first or fid
                     c=dict(item['config'])
-                    with opened(p,c.get('sheet'),read_settings(p)) as (vs,_):
+                    with checked_opened(s,fid,c.get('sheet'),read_settings(s,fid)) as (vs,_):
                         c['ranges']=resolve_bounds(vs,c);plots.append(model(vs,c))
                 settings=q.get('layout',{})
                 spec,prepared=composite_model(plots,settings)
@@ -359,7 +472,7 @@ def create_app(password=None,root=None,*,desktop=False,policy=None,clock=time.ti
                 raise HTTPException(404)
             try:
                 async with limits:return await run_in_threadpool(run)
-            except (ValueError,TypeError,KeyError,IndexError,OverflowError,OSError) as e:raise Problem('组合绘图：'+str(e)[:220]) from e
+            except (ValueError,TypeError,KeyError,IndexError,OverflowError,OSError) as e:raise Problem('组合绘图：'+diagnostic(s,e,220)) from e
     def quality_csv(result):
         # A long report preserves independent summary fields, event rows and
         # metadata without inventing a cross-product of different record axes.
@@ -376,9 +489,9 @@ def create_app(password=None,root=None,*,desktop=False,policy=None,clock=time.ti
     async def quality_route(fid:str,op:str,r:Request):
         from .quality import check
         with lease(r) as s:
-            p=resolve(s.folder,fid);q=await obj(r)
+            p=resolve(s,fid);q=await obj(r)
             def run():
-                with opened(p,q.get('sheet'),read_settings(p)) as (vs,_):
+                with checked_opened(s,fid,q.get('sheet'),read_settings(s,fid)) as (vs,_):
                     q['ranges']=resolve_bounds(vs,q)
                     result=check(vs,q)
                 if op=='preview':return result
@@ -387,15 +500,15 @@ def create_app(password=None,root=None,*,desktop=False,policy=None,clock=time.ti
                 raise HTTPException(404)
             try:
                 async with limits:return await run_in_threadpool(run)
-            except (ValueError,TypeError,KeyError,IndexError,OverflowError,OSError) as e:raise Problem('数据质检：'+str(e)[:220]) from e
+            except (ValueError,TypeError,KeyError,IndexError,OverflowError,OSError) as e:raise Problem('数据质检：'+diagnostic(s,e,220)) from e
     @app.post('/api/file/{fid}/calculate/{op}')
     async def calculate_route(fid:str,op:str,r:Request):
         from .calculations import calculate
         from .exchange import build_arrays,write_nc,MAX_NATIVE_VALUES,MAX_BYTES
         with lease(r) as s:
-            p=resolve(s.folder,fid);q=await obj(r)
+            p=resolve(s,fid);q=await obj(r)
             def run():
-                with opened(p,q.get('sheet'),read_settings(p)) as (vs,_):
+                with checked_opened(s,fid,q.get('sheet'),read_settings(s,fid)) as (vs,_):
                     # Calculation coordinate mapping is distinct from the
                     # display-coordinate selection filters.
                     q['ranges']=resolve_bounds(vs,{**q,'coordinates':q.get('filters',[])})
@@ -416,7 +529,7 @@ def create_app(password=None,root=None,*,desktop=False,policy=None,clock=time.ti
                     name=result_name(s,fid,'nc','derived-'+q['method'])
                     ticket=store.begin(s.folder,'.nc',count);store.before_write(ticket,count)
                     os.replace(path,ticket.part);store.recorded(ticket,count)
-                    info=finalize(ticket,name)
+                    info=finalize(ticket,name,'derived')
                     return {**info,'summary':summary}
                 except BaseException:
                     if ticket:store.abort(ticket)
@@ -424,26 +537,26 @@ def create_app(password=None,root=None,*,desktop=False,policy=None,clock=time.ti
                 finally:path.unlink(missing_ok=True)
             try:
                 async with limits:return await run_in_threadpool(run)
-            except (ValueError,TypeError,KeyError,IndexError,OverflowError,OSError) as e:raise Problem('海洋计算：'+str(e)[:220]) from e
+            except (ValueError,TypeError,KeyError,IndexError,OverflowError,OSError) as e:raise Problem('海洋计算：'+diagnostic(s,e,220)) from e
     @app.post('/api/file/{fid}/auto-smooth')
     async def auto_smooth(fid:str,r:Request):
         from .figures import recommend_smoothing
         with lease(r) as s:
-            p=resolve(s.folder,fid);q=await obj(r)
+            p=resolve(s,fid);q=await obj(r)
             def run():
-                with opened(p,q.get('sheet'),read_settings(p)) as (vs,_):
+                with checked_opened(s,fid,q.get('sheet'),read_settings(s,fid)) as (vs,_):
                     q['ranges']=resolve_bounds(vs,q)
                     return recommend_smoothing(vs,q,q.get('level','light'),q.get('method','gaussian'))
             try:
                 async with limits:return await run_in_threadpool(run)
-            except (ValueError,TypeError,KeyError,IndexError,OverflowError,OSError) as e:raise Problem('自动平滑：'+str(e)[:220]) from e
+            except (ValueError,TypeError,KeyError,IndexError,OverflowError,OSError) as e:raise Problem('自动平滑：'+diagnostic(s,e,220)) from e
     @app.post('/api/file/{fid}/{op}')
     async def action(fid:str,op:str,r:Request):
         with lease(r) as s:
-            p=resolve(s.folder,fid);q=await obj(r)
+            p=resolve(s,fid);q=await obj(r)
             def run():
                 try:
-                    with opened(p,q.get('sheet'),read_settings(p)) as (vs,_):
+                    with checked_opened(s,fid,q.get('sheet'),read_settings(s,fid)) as (vs,_):
                         q['ranges']=resolve_bounds(vs,q)
                         if op in ['plot','png']:
                             spec,par=model(vs,q)
@@ -477,6 +590,6 @@ def create_app(password=None,root=None,*,desktop=False,policy=None,clock=time.ti
                             buf=io.BytesIO();df.to_excel(buf,index=False,engine='openpyxl');return Response(buf.getvalue(),media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
                         raise HTTPException(404)
                 except (Problem,HTTPException):raise
-                except (ValueError,TypeError,IndexError,KeyError,OverflowError,OSError) as e:raise Problem('数据或参数无法处理：'+str(e)[:220]) from e
+                except (ValueError,TypeError,IndexError,KeyError,OverflowError,OSError) as e:raise Problem('数据或参数无法处理：'+diagnostic(s,e,220)) from e
             async with limits:return await run_in_threadpool(run)
     app.mount('/',StaticFiles(directory=HERE/'static',html=True),name='studio');return app

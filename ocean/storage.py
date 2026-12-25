@@ -1,9 +1,9 @@
 """Session lease and bounded streaming storage; no public files or fixed default quota."""
 from __future__ import annotations
-from dataclasses import dataclass
+from dataclasses import dataclass,field
 from contextlib import contextmanager
 from pathlib import Path
-import os,re,secrets,shutil,threading,time
+import os,re,secrets,shutil,threading,time,stat,json
 from fastapi import HTTPException
 
 def envint(name,default,minimum=0,maximum=None):
@@ -37,6 +37,26 @@ class Session:
     last:float
     active:int=0
     closing:bool=False
+    references:dict=field(default_factory=dict)
+    metadata:dict=field(default_factory=dict)
+
+NATIVE_SUFFIXES={'.nc','.nc4','.cdf','.mat','.txt','.csv','.tsv','.xls','.xlsx'}
+
+@dataclass(frozen=True)
+class NativeReference:
+    path:Path
+    name:str
+    fingerprint:tuple
+    @property
+    def size(self):return self.fingerprint[2]
+    @staticmethod
+    def signature(path):
+        info=path.stat(follow_symlinks=False)
+        if not stat.S_ISREG(info.st_mode):raise OSError('not a regular file')
+        return (info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_ctime_ns)
+    def unchanged(self):
+        try:return self.signature(self.path)==self.fingerprint
+        except (OSError,ValueError):return False
 
 @dataclass
 class Ticket:
@@ -55,7 +75,7 @@ class Store:
     def __init__(self,folder,policy,clock=time.time,disk_usage=shutil.disk_usage):
         self.folder=Path(folder);self.folder.mkdir(mode=0o700,parents=True,exist_ok=True)
         self.policy=policy;self.clock=clock;self.disk_usage=disk_usage;self.lock=threading.RLock()
-        self.sessions={};self.tickets={}
+        self.sessions={};self.tickets={};self.native_prepare={};self.native_claim={}
     def new(self,key=None):
         with self.lock:
             if len(self.sessions)>=64:raise HTTPException(429,'在线会话已满')
@@ -100,6 +120,11 @@ class Store:
         return bool(self.policy.ttl and self.clock()-s.last>self.policy.ttl and not s.active)
     def _remove(self,s):
         self.sessions.pop(s.key,None)
+        s.references.clear();s.metadata.clear()
+        for k,(key,*_) in list(self.native_prepare.items()):
+            if key==s.key:self.native_prepare.pop(k,None)
+        for k,(key,*_) in list(self.native_claim.items()):
+            if key==s.key:self.native_claim.pop(k,None)
         shutil.rmtree(s.folder,ignore_errors=True)
     @contextmanager
     def lease(self,key):
@@ -119,6 +144,7 @@ class Store:
             s.closing=True
     def clean(self):
         with self.lock:
+            self._clean_native_tickets()
             for s in list(self.sessions.values()):
                 if not s.active and (s.closing or self.expired(s)):self._remove(s)
             live={s.folder.name for s in self.sessions.values()}
@@ -145,6 +171,11 @@ class Store:
         names=list(folder.glob('*.name'))
         data=sum(p.stat().st_size for p in folder.iterdir() if p.is_file() and p.suffix in ('.nc','.nc4','.cdf','.mat','.txt','.csv','.tsv','.xls','.xlsx') and (folder/(p.stem+'.name')).is_file())
         count=len(names)
+        if self.policy.desktop:
+            session=next((s for s in self.sessions.values() if s.folder==folder),None)
+            if session:
+                data+=sum(r.size for r in session.references.values())
+                count+=sum(not (folder/(fid+'.name')).is_file() for fid in session.references)
         return count,data
     def _quota(self,folder,extra=0,add_count=0):
         p=self.policy
@@ -182,10 +213,92 @@ class Store:
         with self.lock:self.tickets.pop(t.fid,None)
     def abort(self,t):
         with self.lock:
-            for p in (t.part,t.final,t.folder/(t.fid+'.name'),t.folder/(t.fid+'.json'),t.folder/(t.fid+'.json.part'),t.folder/(t.fid+'.name.part')):
+            for p in (t.part,t.final,t.folder/(t.fid+'.name'),t.folder/(t.fid+'.json'),t.folder/(t.fid+'.json.part'),t.folder/(t.fid+'.name.part'),t.folder/(t.fid+'.source'),t.folder/(t.fid+'.source.part'),t.folder/(t.fid+'.pending'),t.folder/(t.fid+'.pending.part')):
                 try:p.unlink(missing_ok=True)
                 except OSError:pass  # Retry temporary-file cleanup on the next sweep.
             self.tickets.pop(t.fid,None)
+            for s in self.sessions.values():
+                if s.folder==t.folder:s.metadata.pop(t.fid,None)
+    def _clean_native_tickets(self):
+        now=self.clock()
+        for k,(key,expiration) in list(self.native_prepare.items()):
+            if now>expiration or key not in self.sessions:self.native_prepare.pop(k,None)
+        for k,(key,expiration,ref) in list(self.native_claim.items()):
+            if now>expiration or key not in self.sessions:self.native_claim.pop(k,None)
+    def _require_desktop(self):
+        if not self.policy.desktop:raise HTTPException(404,'本功能仅本机桌面版支持')
+    def prepare_native(self,s):
+        with self.lock:
+            self._require_desktop();self._clean_native_tickets()
+            if self.sessions.get(s.key) is not s or s.closing:raise HTTPException(401,'本机文件会话已失效')
+            if len(self.native_prepare)>=64:raise HTTPException(429,'待选择文件请求过多，请稍后重试')
+            k=secrets.token_hex(24);self.native_prepare[k]=(s.key,self.clock()+120)
+            return k
+    def consume_native_prepare(self,ticket):
+        with self.lock:
+            self._require_desktop();self._clean_native_tickets()
+            if not isinstance(ticket,str) or not re.fullmatch('[a-f0-9]{48}',ticket):raise HTTPException(403,'文件选择凭据无效')
+            item=self.native_prepare.pop(ticket,None)
+            if not item:raise HTTPException(403,'文件选择凭据已失效')
+            s=self.sessions.get(item[0])
+            if not s or s.closing:raise HTTPException(401,'本机文件会话已失效')
+            return s.key
+    def stage_native_selection(self,key,paths):
+        # This is called exclusively by the native OS dialog, never an HTTP route.
+        with self.lock:
+            self._require_desktop();self._clean_native_tickets()
+            s=self.sessions.get(key)
+            if not s or s.closing:raise HTTPException(401,'本机文件会话已失效')
+            if not isinstance(paths,(tuple,list)) or not 1<=len(paths)<=32:raise HTTPException(422,'每次请选择1至32个文件')
+            if len(self.native_claim)+len(paths)>128:raise HTTPException(429,'待导入文件过多，请先完成现有导入')
+            refs=[];seen=set()
+            for raw in paths:
+                try:
+                    path=Path(raw).resolve(strict=True)
+                    # Never register a private app-managed temporary file as an original.
+                    if path.is_relative_to(self.folder.parent.resolve()):raise HTTPException(422,'不能将应用私有临时文件作为本机原始文件')
+                    if path.suffix.lower() not in NATIVE_SUFFIXES or not path.name or len(path.name)>255:raise HTTPException(422,'存在不支持的文件类型或名称')
+                    signature=NativeReference.signature(path)
+                    if signature[2]<=0:raise HTTPException(422,'所选文件为空')
+                    if self.policy.max_file and signature[2]>self.policy.max_file:raise HTTPException(413,'超过管理员配置的单文件大小上限')
+                except (OSError,ValueError,TypeError):raise HTTPException(422,'所选文件无法读取或不是普通文件；请重新选择')
+                if path in seen:continue
+                refs.append(NativeReference(path,path.name,signature));seen.add(path)
+            out=[]
+            for ref in refs:
+                ticket=secrets.token_hex(24);self.native_claim[ticket]=(key,self.clock()+600,ref)
+                out.append({'ticket':ticket,'name':ref.name,'bytes':ref.size})
+            return out
+    def claim_native_reference(self,s,ticket):
+        with self.lock:
+            self._require_desktop();self._clean_native_tickets()
+            if not isinstance(ticket,str) or not re.fullmatch('[a-f0-9]{48}',ticket):raise HTTPException(403,'文件导入凭据无效')
+            item=self.native_claim.get(ticket)
+            if not item or item[0]!=s.key or s.closing:raise HTTPException(403,'文件导入凭据不属于当前会话或已失效')
+            self.native_claim.pop(ticket,None)
+            ref=item[2]
+            if not ref.unchanged():raise HTTPException(409,'本机源文件已变更，请重新选择')
+            self._quota(s.folder,ref.size,1)
+            fid=secrets.token_hex(12);s.references[fid]=ref
+            return fid,ref
+    def native_path(self,s,fid):
+        ref=s.references.get(fid)
+        if ref is None:return None
+        if not ref.unchanged():raise HTTPException(409,'本机源文件已移动、替换或修改。请从数据列表移除并重新选择；原始文件未修改。')
+        return ref.path
+    def release_native_reference(self,s,fid):
+        with self.lock:return s.references.pop(fid,None)
+    def redact_native(self,key,message):
+        with self.lock:
+            session=self.sessions.get(key)
+            if session:
+                for ref in session.references.values():
+                    path=ref.path;parent=path.parent
+                    spellings={str(path),path.as_posix(),str(parent),parent.as_posix(),path.as_uri(),parent.as_uri()}
+                    spellings|={json.dumps(x,ensure_ascii=True)[1:-1] for x in tuple(spellings)}
+                    for spelling in sorted(spellings,key=len,reverse=True):
+                        if len(spelling)>2:message=message.replace(spelling,'[本机文件]')
+            return message
     def settings(self):
         p=self.policy
-        return {'desktop':p.desktop,'ttl_hours':p.ttl/3600 if p.ttl else None,'max_file':p.max_file,'max_session':p.max_session,'max_files':p.max_files}
+        return {'desktop':p.desktop,'native_import':p.desktop,'ttl_hours':p.ttl/3600 if p.ttl else None,'max_file':p.max_file,'max_session':p.max_session,'max_files':p.max_files}

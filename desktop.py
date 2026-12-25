@@ -26,7 +26,7 @@ def launch():
         sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
         app=create_app(pwd,wd,desktop=True)
         from ocean.downloads import SaveBridge
-        bridge=SaveBridge(app.state.desktop_saves,webview)
+        bridge=SaveBridge(app.state.desktop_saves,webview,app.state.storage)
         srv=uvicorn.Server(uvicorn.Config(app,log_config=None,access_log=False));t=threading.Thread(target=srv.run,kwargs={'sockets':[sock]},daemon=True);t.start()
         for _ in range(250):
             if srv.started:break
@@ -45,7 +45,7 @@ def selftest(out):
     try:
         for asset in ['static/vendor/vue.min.js','static/vendor/plotly.min.js','maps/land-50m.json','samples/section.nc']:
             if not (HERE/asset).is_file():raise RuntimeError('Missing packaged '+asset)
-        with tempfile.TemporaryDirectory() as wd,socket.socket() as sock:
+        with tempfile.TemporaryDirectory() as wd,tempfile.TemporaryDirectory(prefix='OceanStudio-SyntheticSource-') as input_wd,socket.socket() as sock:
             sock.bind(('127.0.0.1',0));port=sock.getsockname()[1];pwd=secrets.token_urlsafe(24)
             app=create_app(pwd,wd,desktop=True)
             server=uvicorn.Server(uvicorn.Config(app,access_log=False,log_config=None))
@@ -79,6 +79,20 @@ def selftest(out):
                 assert bridge.save_result(stage['ticket'])['status']=='saved'
                 with opened(dest) as (vs,_):assert vs['temperature'].shape==(26,96) and 'since' in vs['time'].attrs['units']
                 stats=json.loads(request(f'api/file/{fid}/stats',{'var':'temperature'}));assert stats['valid']==2476 and stats['missing']==20
+                # Exercise the genuine native-bridge ticket protocol and the
+                # packaged loopback server; only the OS dialog return is a
+                # synthetic test double, never claim a real GUI click.
+                native_bridge=SaveBridge(app.state.desktop_saves,SimpleNamespace(OPEN_DIALOG=10),app.state.storage)
+                original=HERE/'samples/section.nc';original_stat=original.stat()
+                native_bridge._window=SimpleNamespace(create_file_dialog=lambda *a,**k:[str(original)])
+                prepared=json.loads(request('api/native-import/prepare',{}))
+                chosen=native_bridge.choose_files(prepared['ticket']);assert chosen['status']=='selected'
+                native=json.loads(request('api/native-import/claim',{'ticket':chosen['files'][0]['ticket']}))
+                assert native['source']=='native' and native['timings']['transfer_ms']==0
+                assert not list(app.state.storage.folder.rglob(native['id']+'.nc'))
+                nstats=json.loads(request(f"api/file/{native['id']}/stats",{'var':'temperature'}))
+                assert nstats['valid']==2476 and original.stat().st_mtime_ns==original_stat.st_mtime_ns
+
                 sid=json.loads(request('api/sample/sheet',{}))['id']
                 setup={'sheet':'外海','header_line':1,'data_start':2,'time_mode':'column','time_column':'time','time_format':'auto'}
                 preview=json.loads(request(f'api/file/{sid}/import-preview',setup));assert not preview['error'] and preview['time_preview']['invalid']==0
@@ -93,10 +107,30 @@ def selftest(out):
                 combo={'panels':[{'id':fid,'config':cfg},{'id':did,'config':x}],'layout':{'rows':2,'cols':1,'share_time':True,'share_depth':True}}
                 composite=json.loads(request('api/composite/preview',combo));assert composite['layout']['xaxis2']['matches']=='x'
                 image=request('api/composite/png',{**combo,'export':{'dpi':300,'width':6,'height':4}});assert struct.unpack('>II',image[16:24])==(1800,1200)
+                # Actual frozen package regional map through a trusted local file reference.
+                import netCDF4 as nc,numpy as np
+                gp=Path(input_wd)/'synthetic-global-grid.nc'
+                lon=np.linspace(-179.7,179.7,600);lat=np.linspace(89.7,-89.7,400)
+                with nc.Dataset(gp,'w') as ff:
+                    for key,arr,unit in [('lon',lon,'degrees_east'),('lat',lat,'degrees_north')]:
+                        ff.createDimension(key,len(arr));vv=ff.createVariable(key,'f8',(key,));vv.units=unit;vv[:]=arr
+                    vv=ff.createVariable('z','f4',('lat','lon'),zlib=True,chunksizes=(80,120));vv.units='m';vv.long_name='synthetic elevation';vv[:]=lat[:,None]+lon[None,:]
+                native_bridge._window=SimpleNamespace(create_file_dialog=lambda *a,**k:[str(gp)])
+                prepared=json.loads(request('api/native-import/prepare',{}))
+                chosen=native_bridge.choose_files(prepared['ticket']);assert chosen['status']=='selected',chosen
+                grid=json.loads(request('api/native-import/claim',{'ticket':chosen['files'][0]['ticket']}))
+                gid=grid['id'];assert grid['source']=='native' and any(v['name']=='z' and v['role']=='elevation' and v['grid_candidates'] for v in grid['variables'])
+                geo={'mode':'map','x':'lon','y':'lat','z':'z','options':{'reverse_y':False,'isolines':False}}
+                gplot=json.loads(request(f'api/file/{gid}/plot',geo))['display']['sampling']
+                assert gplot['regional_points']==240000 and gplot['decimated'] and gplot['read_points']<=150000
+                rq={**geo,'coordinates':[{'variable':'lon','min':109,'max':119},{'variable':'lat','min':16,'max':22}]}
+                rplot=json.loads(request(f'api/file/{gid}/plot',rq))['display']['sampling'];assert not rplot['decimated']
+                rr=json.loads(request(f'api/file/{gid}/stats',{**rq,'var':'z'}));assert rr['total']==rplot['regional_points']
+                pnggrid=request(f'api/file/{gid}/png',{**rq,'export':{'dpi':300,'width':6,'height':4}});assert struct.unpack('>II',pnggrid[16:24])==(1800,1200)
                 request('api/logout',{})
             finally:server.should_exit=True;thr.join(8)
         from ocean import __version__
-        out.write_text('PASS: v'+__version__+' runtime, storage, frontend, NC, enhanced contour/color/smoothing/independent physical refinement, 600 DPI PNG, native save callbacks (synthetic destination), conversion roundtrip, auto smoothing + quality + independent anomaly + shared-axis composite PNG, unmodified raw statistics and Excel import preview/derived-time settings',encoding='utf8')
+        out.write_text('PASS: v'+__version__+' runtime, storage, frontend, NC, enhanced contour/color/smoothing/independent physical refinement, 600 DPI PNG, native save and open callbacks (synthetic system dialog return), no-copy local reference, actual lazy geographic grid and raw regional statistics, conversion roundtrip, auto smoothing + quality + independent anomaly + shared-axis composite PNG, unmodified raw statistics and Excel import preview/derived-time settings',encoding='utf8')
     except Exception:
         out.write_text(traceback.format_exc(),encoding='utf8');raise
 if __name__=='__main__':

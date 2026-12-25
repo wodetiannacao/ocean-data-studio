@@ -21,17 +21,74 @@ def plain(a):
 
 ALIASES={"time":["time","timestamp","datetime","date","juld","mtime","时间","日期"],"depth":["depth","dep","z","深度"],"pressure":["pressure","pres","p","压强","压力"],"temperature":["temperature","temp","thetao","sea_water_temperature","温度","水温"],"salinity":["salinity","salt","psal","so","盐度"],"lon":["lon","longitude","long","经度"],"lat":["lat","latitude","纬度"],"u":["u","uo","uvel","eastward_sea_water_velocity","东向流速"],"v":["v","vo","vvel","northward_sea_water_velocity","北向流速"]}
 
-def role(name,attrs):
+def role(name,attrs,shape=None):
     words=[name.split('/')[-1].lower().strip(),str(attrs.get('standard_name','')).lower()]
+    unit=str(attrs.get('units','')).lower().replace(' ','_');axis=str(attrs.get('axis','')).upper()
+    if 'grid_mapping_name' in attrs or words[0] in ('crs','spatial_ref','grid_mapping'):return 'crs'
+    if words[1] in ('longitude',) or unit in ('degrees_east','degree_east','degrees_e','degree_e','degreese','degreee'):return 'lon'
+    if words[1] in ('latitude',) or unit in ('degrees_north','degree_north','degrees_n','degree_n','degreesn','degreen'):return 'lat'
+    if ' since ' in str(attrs.get('units','')).lower() or axis=='T':return 'time'
+    if words[1] in ('sea_floor_depth_below_geoid','sea_floor_depth_below_sea_level','sea_floor_depth_below_sea_surface','height_above_reference_ellipsoid','height_above_mean_sea_level','bedrock_altitude') or words[0] in ('elevation','bathymetry','topography','bed','bedrock','地形','高程','水深地形'):return 'elevation'
     for k,lst in ALIASES.items():
-        if any(w in lst for w in words):return k
-    if ' since ' in str(attrs.get('units','')).lower():return 'time'
+        if any(w in lst for w in words):
+            # A 2-D z field is never the 1-D vertical coordinate.
+            if k=='depth' and shape is not None and len(shape)!=1:return ''
+            return k
+    if words[1] in ('sea_water_pressure','sea_water_pressure_due_to_sea_water'):return 'pressure'
+    if axis=='Z' and (shape is None or len(shape)==1):
+        if unit in ('pa','hpa','kpa','bar','dbar','decibar','decibars'):return 'pressure'
+        if unit in ('m','cm','mm','km','meter','meters','metre','metres') or str(attrs.get('positive','')).lower() in ('up','down'):return 'depth'
     return ''
+
+def dimension_identity(v):
+    return tuple(getattr(v,'dim_ids',v.dims))
+
+def grid_candidates(vs):
+    # Metadata-only detection. Never read the large field to determine shape.
+    xx=[v for v in vs.values() if len(v.shape)==1 and role(v.name,v.attrs,v.shape)=='lon']
+    yy=[v for v in vs.values() if len(v.shape)==1 and role(v.name,v.attrs,v.shape)=='lat']
+    # MATLAB arrays may lack dimension labels. Infer only a unique rectilinear
+    # layout with different longitude/latitude lengths; ambiguous equal-size
+    # axes are deliberately not guessed. Restrict inference to generic shapes.
+    if len(xx)==len(yy)==1:
+        x,y=xx[0],yy[0]
+        generic=lambda v:bool(v.dims) and all(re.fullmatch(r'axis\d+',d) for d in v.dims) and not getattr(v,'labelled_dims',False)
+        if x.shape!=y.shape and generic(x) and generic(y):
+            candidates=[]
+            for z in vs.values():
+                if generic(z) and len(z.shape)>=2 and z.shape.count(x.shape[0])==z.shape.count(y.shape[0])==1:
+                    candidates.append(z)
+            if candidates:
+                x.dims=[x.name];y.dims=[y.name]
+                x.dim_ids=tuple(x.dims);y.dim_ids=tuple(y.dims)
+                for z in candidates:
+                    z.dims=[x.name if n==x.shape[0] else y.name if n==y.shape[0] else d for d,n in zip(z.dims,z.shape)]
+                    z.dim_ids=tuple(z.dims);z.grid_inferred=True
+    for z in vs.values():
+        if len(z.shape)<2 or role(z.name,z.attrs,z.shape)=='crs':continue
+        zz=dimension_identity(z);items=[]
+        for x in xx:
+            for y in yy:
+                dx,dy=dimension_identity(x)[0],dimension_identity(y)[0]
+                if dx==dy or zz.count(dx)!=1 or zz.count(dy)!=1:continue
+                ix,iy=zz.index(dx),zz.index(dy)
+                if z.shape[ix]!=x.shape[0] or z.shape[iy]!=y.shape[0]:continue
+                items.append(dict(x=x.name,y=y.name,x_dim=z.dims[ix],y_dim=z.dims[iy],
+                                  shape=[y.shape[0],x.shape[0]],transpose=ix<iy,
+                                  inferred=bool(getattr(z,'grid_inferred',False))))
+                if len(items)>=16:break
+            if len(items)>=16:break
+        if items:z.grid_candidates=items
 
 class Var:
     def __init__(self,name,dims,shape,dtype,attrs,reader):
         self.name,self.dims,self.shape,self.dtype,self.attrs,self.reader=name,list(dims),tuple(shape),str(dtype),attrs,reader
-    def meta(self):return dict(name=self.name,dims=self.dims,shape=self.shape,dtype=self.dtype,attrs=self.attrs,role=role(self.name,self.attrs))
+    def meta(self):
+        r=role(self.name,self.attrs,self.shape);c=getattr(self,'grid_candidates',[])
+        unit=str(self.attrs.get('units','')).strip().lower()
+        terrain=bool(re.search(r'\b(elevation|bathymetry|topography|bedrock|seafloor|sea floor|bed elevation)\b',str(self.attrs.get('long_name','')),re.I))
+        if c and self.name.split('/')[-1].lower()=='z' and not r and (unit in ('m','cm','mm','km','meter','meters','metre','metres') or terrain):r='elevation'
+        return dict(name=self.name,dims=self.dims,shape=self.shape,dtype=self.dtype,attrs=self.attrs,role=r,grid_candidates=c)
     def take_preserved(self,ranges=None):
         ranges=ranges or {}; ix=[]
         for d,n in zip(self.dims,self.shape):
@@ -132,7 +189,8 @@ def _hmat(path,out,stack):
             a=obj[ix[::-1] if rev else ix]
             if rev:a=a.T
             return a.reshape(-1,order='F') if col else a
-        out[n]=Var(n,[f'axis{i}' for i in range(len(dimshape))],dimshape,obj.dtype,{},read)
+        attrs={k:plain(obj.attrs[k]) for k in ('units','calendar','standard_name','long_name','axis','positive','grid_mapping','grid_mapping_name','coordinates','_FillValue','missing_value','scale_factor','add_offset') if k in obj.attrs}
+        out[n]=Var(n,[f'axis{i}' for i in range(len(dimshape))],dimshape,obj.dtype,attrs,read)
     walk(f,'',0,set())
 
 @contextlib.contextmanager
@@ -149,8 +207,16 @@ def opened(path,sheet=None,settings=None):
             def walk(g,p=''):
                 for n,v in g.variables.items():
                     if np.dtype(v.dtype).kind not in 'biufSU':continue
-                    attrs={k:plain(getattr(v,k)) for k in ['units','calendar','standard_name','long_name','_FillValue','missing_value','scale_factor','add_offset'] if k in v.ncattrs()}
-                    out[p+n]=Var(p+n,v.dimensions,v.shape,v.dtype,attrs,lambda ix,v=v:v[ix])
+                    attrs={k:plain(getattr(v,k)) for k in ['units','calendar','standard_name','long_name','axis','positive','grid_mapping','grid_mapping_name','coordinates','_FillValue','missing_value','scale_factor','add_offset'] if k in v.ncattrs()}
+                    var=Var(p+n,v.dimensions,v.shape,v.dtype,attrs,lambda ix,v=v:v[ix])
+                    # Same dimension names in different NetCDF groups need not
+                    # represent the same physical axis. Resolve declared scope.
+                    ids=[]
+                    for d in v.dimensions:
+                        group=g
+                        while d not in group.dimensions and group.parent is not None:group=group.parent
+                        ids.append((group.path,d))
+                    var.dim_ids=tuple(ids);var.labelled_dims=True;out[p+n]=var
                 for k,gg in g.groups.items():walk(gg,p+k+'/')
             walk(f)
         elif ext=='.mat':
@@ -159,6 +225,7 @@ def opened(path,sheet=None,settings=None):
         elif ext in ['.txt','.csv','.tsv','.xlsx','.xls']:sheets=_table(path,out,sheet,settings)
         else:raise Problem('格式不支持')
         if not out:raise Problem('未找到可用变量')
+        grid_candidates(out)
         yield out,sheets
 
 def numeric(a,missing=()):
