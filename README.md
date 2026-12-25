@@ -2,9 +2,9 @@
 
 面向海洋观测的中文绘图工作台。用同一套界面读取时间序列、剖面、轨迹与格点场；桌面版在 Windows 本机运行，网页版由自己的服务器运行。两种方式都不会修改输入文件。内置测量数据均为模拟样例，不是现场观测。
 
-## v0.3.0
+## v0.3.1
 
-采用浅色海洋蓝三栏科研工作台，保留所有绘图与统计功能。新版移除固定上传容量/数量限制，支持磁盘流式导入、网页24小时闲置保留和本机运行期间不清理；新增 TXT/CSV/TSV/Excel 可配置导入预览、表头/编码/分隔符及日期列组合。默认不改变输入数据，不填补缺测；统计仍采用原始选择。
+采用浅色海洋蓝三栏科研工作台，保留所有绘图与统计功能、流式磁盘导入和可配置 TXT/CSV/TSV/Excel 预览。网页统一口令登录后，可在同一浏览器记住登录365天（滑动有效期），持久卷支持服务重启后继续登录；文件副本仍独立按24小时闲置清理。桌面登录方式不变。默认不改变输入数据，不填补缺测；统计仍采用原始选择。
 
 ## 从一个例子开始
 
@@ -12,10 +12,10 @@
 
 ### Windows 用户
 
-在仓库 **Actions → Build and verify → 最近一次成功运行 → Artifacts** 下载 Windows 构建。只有验证和打包通过的运行才会有完整的安装包和便携包。这是 v0.3.0 开发版产物，不是带数字签名的正式发行版。普通 Actions artifact 保存 7 天。下载后可对照同包的 SHA256SUMS.txt 和 package-manifest.json 核验。
+在仓库 **Actions → Build and verify → 最近一次成功运行 → Artifacts** 下载 Windows 构建。只有验证和打包通过的运行才会有完整的安装包和便携包。这是 v0.3.1 开发版产物，不是带数字签名的正式发行版。普通 Actions artifact 保存 7 天。下载后可对照同包的 SHA256SUMS.txt 和 package-manifest.json 核验。
 
-- 安装版：解压下载的 Actions artifact 后运行 `OceanDataStudio-0.3.0-Windows-x64-Setup.exe`。
-- 便携版：再完整解压 `OceanDataStudio-0.3.0-Windows-x64-portable.zip` 后双击文件夹中的 `OceanDataStudio.exe`，不可单独移动 EXE。
+- 安装版：解压下载的 Actions artifact 后运行 `OceanDataStudio-0.3.1-Windows-x64-Setup.exe`。
+- 便携版：再完整解压 `OceanDataStudio-0.3.1-Windows-x64-portable.zip` 后双击文件夹中的 `OceanDataStudio.exe`，不可单独移动 EXE。
 - 要求 Windows x64，安装 Microsoft Edge **WebView2 Runtime**。如果缺少 Runtime，程序会明确提示并退出。无网电脑需预先准备微软官方 **x64 Evergreen Standalone Installer（完整离线版）**。安装包不内置 WebView2，不使用在线 bootstrapper 冒充离线安装。桌面主程序、前端、样例和底图离线运行，不需要 Node 或 Python。CI 对冻结程序、解压后的便携程序及安装后的程序进行实际回环服务/绘图导出自检；图形窗口交互、WebView2 兼容性和真实用户数据仍需在目标 Windows 上实测。
 - 自行构建：使用 Python 3.12 x64、Node 20+ 和 Inno Setup 6；在项目根目录依次执行 `npm ci --ignore-scripts`、`npm run assets`、`powershell -ExecutionPolicy RemoteSigned -File scripts/build-windows.ps1`。构建过程需要下载依赖，运行已经构建好的程序不需要。
 
@@ -30,7 +30,7 @@ python3.12 -m venv .venv
 . .venv/bin/activate
 pip install -r requirements.txt
 python scripts/make_samples.py
-# 设置一个自己选择的随机口令（至少 12 字符），不要将它提交到仓库。
+# 设置一个自己选择的随机口令（至少 9 字符，推荐 12 字符以上），不要将它提交到仓库。
 read -rs -p '访问口令: ' OCEAN_PASSWORD; echo; export OCEAN_PASSWORD
 python -m ocean
 ```
@@ -62,8 +62,10 @@ python -m ocean
 ### 导入、数据副本和会话
 
 - 桌面版文件仅传输至本机随机回环端口，临时副本保存在本机，关闭应用清理；运行中不会因闲置超时。网页端首次导入将文件流式写入当前自托管服务器的私有会话磁盘空间，之后绘图与统计只传文件 ID 与配置，不反复上传文件。重复选择文件会新增独立副本。取消/断开/超时清除不完整的临时文件，原文件不修改。
+- 网页管理员统一设置 `OCEAN_PASSWORD`（最少9字符，仍强烈建议随机12字符以上，不要提交、分享或复用真实口令）；没有注册入口。浏览器的随机认证Cookie有365天滑动有效期，每次有效后端访问续期。认证与文件工作区分离，因此文件闲置清理后无需重新登录，可以导入新的数据。主动退出撤销当前浏览器令牌；清除浏览器Cookie后需重新登录；管理员修改实际运行配置口令并重启/重建服务则永久撤销旧令牌，即使后来改回旧口令也不能恢复。服务器只保存高熵Token的哈希、到期时间、私有文件工作区关联和带随机盐的高成本单向口令轮换标记，不保存明文口令或原始Token。未登录请求仍有失败尝试限流；每台部署最多1024个未过期认证令牌，过期自动清理。
+
 - 网页默认最后一次后端 API 活动后闲置 24 小时才清理（每60秒检查；活跃上传/分析结束后才开始计时）。退出清理本会话副本；浏览器本地已保存版式和角色，以及已下载的结果不会被删除。桌面使用随机端口和私有 WebView2 会话，跨重启的模板存储不保证，建议保存绘图参数 JSON。
-- Compose 用私有命名磁盘卷 `ocean_sessions` 保存 `/data`，不再把大文件放在 /tmp 内存盘。只读容器根、非 root、口令认证及容器计算资源保护保持开启。服务器重启后原认证会话不可继续，遗留副本按闲置安全时效清理。非容器运行可设置 `OCEAN_STORE` 到受保护的磁盘位置。
+- Compose 用私有命名磁盘卷 `ocean_sessions` 保存 `/data`，不再把大文件放在 /tmp 内存盘。只读容器根、非 root、口令认证及容器计算资源保护保持开启。网页认证令牌哈希保存在此私有卷中的 SQLite 数据库，Cookie 为 HttpOnly / SameSite=Strict；启用 OCEAN_HTTPS=1 时同时设 Secure。保留卷即可在重启后恢复当前浏览器登录以及尚未到闲置清理时间的私有文件。删除卷会丢失认证状态和临时副本。非容器运行可设置 `OCEAN_STORE` 到受保护的磁盘位置。
 - 管理员可配环境变量（桌面也接受配额环境变量）：`OCEAN_MAX_FILE_BYTES`、`OCEAN_MAX_SESSION_BYTES`、`OCEAN_MAX_FILES`，默认均为 0（不设固定限额）；`OCEAN_MIN_FREE_BYTES` 默认 1073741824、`OCEAN_MIN_FREE_PERCENT` 默认 10，预留两者较大值的可用磁盘容量，已接受的并发上传预留计入判断；`OCEAN_SESSION_TTL_HOURS` 网页默认 24（允许 1–720）；`OCEAN_UPLOAD_IDLE_SECONDS` 默认90，`OCEAN_UPLOAD_MAX_SECONDS` 默认14400（4小时）。HTTPS、访问口令和仅受信任使用者仍是重要保护。不要把“不设固定限额”理解为无限磁盘或无限内存。
 - TXT/CSV/TSV 支持自动检测 UTF-8/BOM、GB18030 / GBK、UTF-16/BOM 及字节序，另可手选编码；逗号、制表符、分号、竖线、空白分隔；首个稳定表格区建议表头、可调整实际行号，0 为无表头，可跳过说明/单位行。预览提供原始行与解析表格；只展示前段不代表数据被裁切，应用时逐行验证。
 - Excel .xls/.xlsx 支持工作表选择、说明行/表头/起始行选择；合并单元格留白，不自动填充、不自动拼接多层表头、不计算只有公式而无缓存值的单元格。普通表格每列独立变量，空白列名和重复列名用可区分名称，不自动透视宽表生成二维网格。可选指定时间列的日期文本、明确 strptime 格式、Unix、MATLAB、Excel 两种日期基准，或者选择年/月/日以及可选时分秒列生成派生时间变量；原始列保留。预览展示无效时间数，实际转换仍按原选区及时间转换上限执行；不猜测未知基准或未知时区。

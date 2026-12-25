@@ -4,7 +4,7 @@ services:
     ports:
       - "127.0.0.1:8765:8765"
     environment:
-      OCEAN_PASSWORD: "${OCEAN_PASSWORD:?Set a private password of at least 12 characters}"
+      OCEAN_PASSWORD: "${OCEAN_PASSWORD:?Set a private password of at least 9 characters (12 or more recommended)}"
       OCEAN_HOSTS: "${OCEAN_HOSTS:-localhost,127.0.0.1}"
       OCEAN_HTTPS: "${OCEAN_HTTPS:-0}"
       OCEAN_MAX_FILE_BYTES: "${OCEAN_MAX_FILE_BYTES:-0}"

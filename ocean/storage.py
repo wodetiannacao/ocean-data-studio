@@ -56,15 +56,45 @@ class Store:
         self.folder=Path(folder);self.folder.mkdir(mode=0o700,parents=True,exist_ok=True)
         self.policy=policy;self.clock=clock;self.disk_usage=disk_usage;self.lock=threading.RLock()
         self.sessions={};self.tickets={}
-    def new(self):
+    def new(self,key=None):
         with self.lock:
             if len(self.sessions)>=64:raise HTTPException(429,'在线会话已满')
             folder=self.folder/secrets.token_hex(16);folder.mkdir(mode=0o700)
-            key=secrets.token_urlsafe(32);s=Session(key,folder,self.clock());self.sessions[key]=s
+            key=key or secrets.token_urlsafe(32);s=Session(key,folder,self.clock());self.sessions[key]=s
             return s
+    def web_workspace(self,key,folder_id):
+        """Resume only the directory explicitly bound to this auth token.
+        Its file idle lifetime is independent of the authentication lifetime.
+        """
+        with self.lock:
+            s=self.sessions.get(key)
+            if s and s.closing and s.active:raise HTTPException(401,'文件会话正在关闭')
+            if s and not s.closing and not self.expired(s):return s
+            if s:self._remove(s)
+            if len(self.sessions)>=64:
+                self.clean()
+                if len(self.sessions)>=64:raise HTTPException(429,'在线文件会话已满')
+            if folder_id and re.fullmatch('[a-f0-9]{32}',folder_id):
+                folder=self.folder/folder_id
+                if folder.is_dir() and not folder.is_symlink() and not any(q.folder==folder for q in self.sessions.values()):
+                    last=folder.stat().st_mtime
+                    if not self.policy.ttl or self.clock()-last<=self.policy.ttl:
+                        s=Session(key,folder,last);self.sessions[key]=s;return s
+                    shutil.rmtree(folder,ignore_errors=True)
+            return self.new(key)
+    def revoke_web_workspace(self,key,folder_id):
+        with self.lock:
+            s=self.sessions.get(key)
+            if s:
+                s.closing=True
+                if not s.active:self._remove(s)
+            elif folder_id and re.fullmatch('[a-f0-9]{32}',folder_id):
+                folder=self.folder/folder_id
+                if folder.is_dir() and not folder.is_symlink() and not any(q.folder==folder for q in self.sessions.values()):
+                    shutil.rmtree(folder,ignore_errors=True)
     def touch(self,s):
         s.last=self.clock()
-        try:os.utime(s.folder,None)
+        try:os.utime(s.folder,(s.last,s.last))
         except OSError:pass
     def expired(self,s):
         return bool(self.policy.ttl and self.clock()-s.last>self.policy.ttl and not s.active)
@@ -101,8 +131,8 @@ class Store:
             for p in list(self.folder.iterdir()):
                 if p.is_symlink() or not p.is_dir():continue
                 if re.fullmatch(r'[a-f0-9]{32}',p.name) and p.name not in live:
-                    # A service restart invalidates in-memory session credentials.
-                    # Keep abandoned dirs only until the configured idle interval.
+                    # A web token may resume its own bound directory until the
+                    # ordinary idle interval; abandoned dirs age out as usual.
                     if self.policy.ttl and self.clock()-p.stat().st_mtime>self.policy.ttl:
                         shutil.rmtree(p,ignore_errors=True)
     def shutdown_desktop(self):

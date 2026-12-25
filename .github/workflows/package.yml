@@ -36,6 +36,7 @@ jobs:
       - run: python scripts/make_samples.py && python -m unittest discover -s tests -v
       - run: python -m playwright install --with-deps chromium
       - run: CHROME_BIN="$(python -c 'from playwright.sync_api import sync_playwright; p=sync_playwright().start(); print(p.chromium.executable_path); p.stop()')" python scripts/browser_smoke.py
+      - run: CHROME_BIN="$(python -c 'from playwright.sync_api import sync_playwright; p=sync_playwright().start(); print(p.chromium.executable_path); p.stop()')" python scripts/auth_browser_smoke.py
   web-container:
     runs-on: ubuntu-latest
     timeout-minutes: 16
@@ -44,12 +45,13 @@ jobs:
       - name: Validate and test the private Docker Compose deployment
         shell: bash
         run: |
-          export OCEAN_PASSWORD="$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
+          export OCEAN_PASSWORD="$(python3 -c 'import secrets; print(secrets.token_urlsafe(8)[:9])')"
           trap 'docker compose down -v' EXIT
           docker compose config --quiet
           docker compose up -d --build
           python3 scripts/container_smoke.py
           docker compose exec -T -e OCEAN_TEST_LARGE=1 ocean python - < scripts/container_smoke.py
+          python3 scripts/container_auth_smoke.py
   windows-x64:
     runs-on: windows-2025
     timeout-minutes: 30
@@ -66,7 +68,7 @@ jobs:
         run: ./scripts/build-windows.ps1
       - uses: actions/upload-artifact@v4
         with:
-          name: OceanDataStudio-0.3.0-Windows-x64
+          name: OceanDataStudio-0.3.1-Windows-x64
           retention-days: 7
           if-no-files-found: error
           path: |

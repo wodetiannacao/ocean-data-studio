@@ -1,6 +1,6 @@
 $ErrorActionPreference = "Stop"
 Set-Location (Join-Path $PSScriptRoot "..")
-$version = "0.3.0"
+$version = "0.3.1"
 if (-not (Test-Path .venv-win\Scripts\python.exe)) {
   python -m venv .venv-win
   if ($LASTEXITCODE) { throw "Python 3.12 x64 required" }

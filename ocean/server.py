@@ -1,7 +1,7 @@
 """Single-worker authenticated API. Stream uploads into private disk storage."""
 from __future__ import annotations
 import asyncio,hmac,io,json,os,re,shutil,tempfile,time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager,contextmanager,ExitStack
 from pathlib import Path
 from urllib.parse import urlsplit,unquote
 from fastapi import FastAPI,Request,Response,HTTPException
@@ -16,6 +16,7 @@ from .timeaxis import convert
 from .figures import model,png,js
 from .selection import resolve_bounds
 from .storage import Store,StoragePolicy
+from .auth import WebAuth,AUTH_TTL,COOKIE
 from .tableio import is_table,preview_table
 HERE=Path(__file__).resolve().parent
 ALLOWED={'.nc','.nc4','.cdf','.mat','.csv','.txt','.tsv','.xls','.xlsx'}
@@ -28,13 +29,24 @@ def create_app(password=None,root=None,*,desktop=False,policy=None,clock=time.ti
     folder=Path(root or os.getenv('OCEAN_STORE',tempfile.gettempdir()))/'ocean-sessions'
     policy=policy or StoragePolicy.from_env(desktop)
     store=Store(folder,policy,clock,disk_usage)
-    tries={};limits=asyncio.Semaphore(3)
+    tries={};limits=asyncio.Semaphore(3);auth=None
+    minimum=12 if policy.desktop else 9
+    secure=os.getenv('OCEAN_HTTPS','0')=='1'
+    def cookie(resp,token):
+        resp.set_cookie(COOKIE,token,max_age=AUTH_TTL,httponly=True,samesite='strict',secure=secure,path='/')
+    def clear_cookie(resp,name):resp.delete_cookie(name,path='/',secure=secure,httponly=True,samesite='strict')
+    def sweep():
+        with store.lock:
+            store.clean()
+            if auth:auth.clean()
     @asynccontextmanager
     async def life(_):
-        if len(password)<12:raise RuntimeError('请先设置不少于 12 字符的 OCEAN_PASSWORD；不会无认证启动服务。')
-        store.clean()
+        nonlocal auth
+        if len(password)<minimum:raise RuntimeError(f'请先设置不少于 {minimum} 字符的 OCEAN_PASSWORD；不会无认证启动服务。')
+        if not policy.desktop:auth=WebAuth(store.folder,password,clock)
+        sweep()
         async def loop():
-            while True:await asyncio.sleep(60);await run_in_threadpool(store.clean)
+            while True:await asyncio.sleep(60);await run_in_threadpool(sweep)
         t=asyncio.create_task(loop())
         try:yield
         finally:
@@ -52,11 +64,28 @@ def create_app(password=None,root=None,*,desktop=False,policy=None,clock=time.ti
             if org and urlsplit(org).netloc.lower()!=req.headers.get('host','').lower():return JSONResponse({'detail':'不接受跨站请求'},status_code=403)
             if req.headers.get('x-ocean-request')!='1':return JSONResponse({'detail':'请求缺少本地应用标识'},status_code=403)
         resp=await call(req);resp.headers['X-Content-Type-Options']='nosniff';resp.headers['Referrer-Policy']='no-referrer';resp.headers['X-Frame-Options']='DENY'
-        if req.url.path.startswith('/api/'):resp.headers['Cache-Control']='no-store'
+        if req.url.path.startswith('/api/'):
+            resp.headers['Cache-Control']='no-store'
+            token=getattr(req.state,'renew_auth',None)
+            if token and not getattr(req.state,'logout_auth',False):cookie(resp,token)
         return resp
     @app.exception_handler(Problem)
     async def error(_,e):return JSONResponse({'detail':str(e)[:500]},status_code=422)
-    def lease(r):return store.lease(r.cookies.get('ocean_session',''))
+    @contextmanager
+    def lease(r):
+        if policy.desktop:
+            with store.lease(r.cookies.get('ocean_session','')) as s:yield s
+            return
+        raw=r.cookies.get(COOKIE,'')
+        with ExitStack() as stack:
+            with store.lock:
+                record=auth.authorize(raw)
+                if not record:raise HTTPException(401,'请先登录；记住登录已失效')
+                r.state.renew_auth=raw
+                s=store.web_workspace(record.key,record.folder_id)
+                s=stack.enter_context(store.lease(s.key))
+                if s.folder.name!=record.folder_id:auth.bind(record,s.folder.name)
+            yield s
     async def obj(r):
         bb=bytearray()
         async for chunk in r.stream():
@@ -68,28 +97,43 @@ def create_app(password=None,root=None,*,desktop=False,policy=None,clock=time.ti
         return o
     @app.post('/api/login')
     async def login(r:Request):
-        key=r.client.host if r.client else 'local';now=time.time()
+        key=r.client.host if r.client else 'local';p=(await obj(r)).get('password','');now=time.time()
         with store.lock:
-            # Don't grow an unbounded failed-login index.
+            # Rate-limit failed attempts, including concurrent guesses.
             for ip,v in list(tries.items()):
                 if not v or v[-1]<now-300:tries.pop(ip,None)
             if key not in tries and len(tries)>=4096:raise HTTPException(429,'登录请求过多，请稍后再试')
             attempts=[t for t in tries.get(key,[]) if t>now-300];tries[key]=attempts
             if len(attempts)>=10:raise HTTPException(429,'稍后再试')
-        p=(await obj(r)).get('password','')
-        if not isinstance(p,str) or not hmac.compare_digest(p.encode(),password.encode()) or len(password)<12:
-            with store.lock:
-                if len(tries)<4096 or key in tries:attempts.append(now)
-            raise HTTPException(401,'访问口令不正确')
-        s=store.new()
-        resp=JSONResponse({'ok':True,**store.settings()});resp.set_cookie('ocean_session',s.key,httponly=True,samesite='strict',secure=os.getenv('OCEAN_HTTPS','0')=='1');return resp
+            if not isinstance(p,str) or not hmac.compare_digest(p.encode(),password.encode()) or len(password)<minimum:
+                attempts.append(now)
+                raise HTTPException(401,'访问口令不正确')
+            tries.pop(key,None)
+            resp=JSONResponse({'ok':True,**store.settings()})
+            if policy.desktop:
+                s=store.new();resp.set_cookie('ocean_session',s.key,httponly=True,samesite='strict',secure=secure)
+            else:
+                old=auth.revoke(r.cookies.get(COOKIE,''))
+                if old:store.revoke_web_workspace(old.key,old.folder_id)
+                cookie(resp,auth.issue())
+                clear_cookie(resp,'ocean_session')
+        return resp
     @app.get('/api/status')
     def status(r:Request):
         with lease(r):return {'ok':True,**store.settings()}
     @app.post('/api/logout')
     def logout(r:Request):
-        with lease(r) as s:store.logout(s)
-        resp=JSONResponse({'ok':True});resp.delete_cookie('ocean_session');return resp
+        resp=JSONResponse({'ok':True})
+        if policy.desktop:
+            with lease(r) as s:store.logout(s)
+            clear_cookie(resp,'ocean_session')
+        else:
+            r.state.logout_auth=True
+            with store.lock:
+                record=auth.revoke(r.cookies.get(COOKIE,''))
+                if record:store.revoke_web_workspace(record.key,record.folder_id)
+            clear_cookie(resp,COOKIE);clear_cookie(resp,'ocean_session')
+        return resp
     def safe_name(name):
         name=Path(str(name).replace('\\','/')).name
         if not name or '\x00' in name or len(name)>255:raise Problem('无效文件名')
